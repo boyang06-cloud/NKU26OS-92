@@ -15,8 +15,6 @@ extern int do_kill(int pid) __attribute__((weak));
 static int sys_exit(uint64_t arg[]) { return do_exit((int)arg[0]); }
 static int sys_fork(uint64_t arg[])
 {
-    // 模块三完成用户地址空间复制前，不允许触发旧版 copy_mm 的断言。
-    if (current->mm != NULL) return -E_UNIMP;
     return do_fork(0, current->tf->gpr.sp, current->tf);
 }
 static int sys_wait(uint64_t arg[]) { return do_wait((int)arg[0], (int *)arg[1]); }

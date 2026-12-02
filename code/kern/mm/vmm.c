@@ -202,7 +202,32 @@ out:
     return ret;
 }
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2413124
+// dup_mmap - 按 VMA 粒度复制父进程的用户地址空间
+int dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    assert(to != NULL && from != NULL);
+    list_entry_t *list = &(from->mmap_list), *le = list;
+
+    while ((le = list_prev(le)) != list)
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        struct vma_struct *nvma = vma_create(vma->vm_start, vma->vm_end, vma->vm_flags);
+        if (nvma == NULL)
+        {
+            return -E_NO_MEM;
+        }
+        insert_vma_struct(to, nvma);
+
+        // 本实验普通 fork 逐页复制，不共享物理页
+        bool share = 0;
+        if (copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, share) != 0)
+        {
+            return -E_NO_MEM;
+        }
+    }
+    return 0;
+}
 
 
 

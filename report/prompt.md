@@ -235,4 +235,107 @@ Post-Condition：
   并回收其内核栈和进程控制块。
 - 没有匹配子进程时返回 `-E_BAD_PROC`；子进程仍在运行时睡眠并等待唤醒。
 - 按地址空间引用计数处理需要回收的内存。
+
+# 模块三
+
+````
+[PROMPT]
+
+**任务**：修改 `kern/process/proc.c`、`kern/mm/vmm.c`、`kern/mm/pmm.c` 中模块三对应的位置，实现用户进程复制。
+
+**操作要求**：在项目中修改实际文件，保留内核线程路径和已有函数；只在标记处补全，不修改测试和其他模块。
+
+**输出要求**：以工程真实定义为准，完成后说明三条路径：内核线程、共享地址空间、普通 fork。
+
+[RELY]
+
+struct mm_struct（mmap_list/mmap_cache/pgdir/map_count/mm_count/mm_lock）、struct vma_struct；
+mm_create、setup_pgdir、mm_count_inc/dec、lock_mm/unlock_mm、vma_create、insert_vma_struct；
+get_pte、page_insert、alloc_page、page2kva、pte2page、copy_range、USER_ACCESS、PTSIZE；
+CLONE_VM、boot_pgdir_pa、PADDR、KSTACKSIZE；list_prev、le2vma。
+
+[GUARANTEE]
+
+```c
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc);
+int dup_mmap(struct mm_struct *to, struct mm_struct *from);
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
+```
+
+[SPECIFICATION]
+
+## copy_mm
+
+**Pre-Condition**：current 是父进程，proc 是新建 PCB。
+
+**Post-Condition**：内核线程 proc->mm=NULL；共享路径增加 oldmm 引用计数并复用；复制路径返回独立 mm，失败不残留半成品。
+
+**Case 1**：current->mm == NULL → proc->mm = NULL。
+**Case 2**：clone_flags & CLONE_VM → mm_count_inc(oldmm)，proc->mm = oldmm。
+**Case 3**：普通 fork → mm_create、setup_pgdir、dup_mmap；成功 mm_count_inc；任一步失败回收 mm。
+
+## dup_mmap
+
+按 from 的 VMA 链表复制：为每个 VMA 建新 vma，插入 to，再调用 copy_range 复制该区间的页；失败返回 -E_NO_MEM。
+
+## copy_range
+
+对 [start,end) 每页：查 from 的页表项；无页表时跳过一段 PTSIZE；有效项则在 to 中建页表、分配新页、复制内容，并用原权限 page_insert。
+
+## do_fork
+
+在 lab4 七步基础上，copy_mm 成功后设置 proc->pgdir：有 mm 时取 PADDR(mm->pgdir)，否则用 boot_pgdir_pa。
+
+**Requirements**：mm 引用计数、页表映射和 TLB 保持一致；失败路径不得泄漏页或页表。
+````
+
+# 模块四
+
+````
+[PROMPT]
+
+**任务**：修改 `kern/process/proc.c` 中模块四标记处，实现 do_exit、do_yield、do_kill。
+
+**操作要求**：保留已有进程创建/复制逻辑；不修改测试；只在标记处补全。
+
+**输出要求**：说明进程退出的资源回收顺序、父子进程关系和唤醒条件。
+
+[RELY]
+
+current、idleproc、initproc、proc_list、proc_struct 的 parent/cptr/optr/yptr、state、exit_code、wait_state、flags；
+PROC_ZOMBIE、PF_EXITING、WT_CHILD、WT_INTERRUPTED、E_KILLED、E_INVAL；
+local_intr_save/restore、wakeup_proc、schedule、find_proc；
+mm_count_dec、exit_mmap、put_pgdir、mm_destroy、boot_pgdir_pa、SATP_MODE_SV39、flush_tlb。
+
+[GUARANTEE]
+
+```c
+int do_exit(int error_code);
+int do_yield(void);
+int do_kill(int pid);
+```
+
+[SPECIFICATION]
+
+## do_exit
+
+**Pre-Condition**：current 不是 idleproc 或 initproc。
+
+**Post-Condition**：mm 被释放，状态为 PROC_ZOMBIE，exit_code 记录错误码；父进程被唤醒；子进程过继给 initproc；不再返回用户态。
+
+**Case 1**：有用户 mm → 先切 satp 到内核页表，再 exit_mmap/put_pgdir/mm_destroy。
+**Case 2**：父进程在等待（SLEEPING + WT_CHILD）→ wakeup_proc。
+**Case 3**：有子进程 → 逐个挂到 initproc 的 cptr 下，僵尸子进程唤醒 initproc。
+
+**Requirements**：释放页目录前必须离开用户页表；临界区内完成进程树和唤醒操作。
+
+## do_yield
+
+设置 current->need_resched=1，返回 0，使调度器在 trap 返回时重新选择线程。
+
+## do_kill
+
+找到目标且未设置 PF_EXITING 时置位并返回 0；目标在可中断等待时唤醒；已退出返回 -E_KILLED；找不到返回 -E_INVAL。
+````
 ```

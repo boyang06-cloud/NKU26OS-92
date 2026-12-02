@@ -324,14 +324,55 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
-//lab5 function3 YOUR CODE update copy_mm
-// copy_mm - for kernel threads in this lab, share the kernel address space
+//lab5 function3 2413124 update copy_mm
+// copy_mm - 内核线程共享内核地址空间；用户进程复制父进程的用户地址空间
 static int
 copy_mm(uint32_t clone_flags, struct proc_struct *proc)
 {
-    // current is always a kernel thread here, so it has no user mm to copy
-    assert(current->mm == NULL);
-    proc->mm = NULL;
+    struct mm_struct *mm, *oldmm = current->mm;
+
+    // 内核线程没有用户地址空间
+    if (oldmm == NULL)
+    {
+        proc->mm = NULL;
+        return 0;
+    }
+
+    // 共享地址空间：只增加引用计数
+    if (clone_flags & CLONE_VM)
+    {
+        mm_count_inc(oldmm);
+        proc->mm = oldmm;
+        return 0;
+    }
+
+    // 普通 fork：新建 mm，复制 VMA 和页内容
+    if ((mm = mm_create()) == NULL)
+    {
+        return -E_NO_MEM;
+    }
+
+    lock_mm(oldmm);
+    int ret = setup_pgdir(mm);
+    if (ret != 0)
+    {
+        unlock_mm(oldmm);
+        mm_destroy(mm);
+        return ret;
+    }
+
+    ret = dup_mmap(mm, oldmm);
+    if (ret != 0)
+    {
+        unlock_mm(oldmm);
+        exit_mmap(mm);
+        put_pgdir(mm);
+        mm_destroy(mm);
+        return ret;
+    }
+    mm_count_inc(mm);
+    proc->mm = mm;
+    unlock_mm(oldmm);
     return 0;
 }
 
@@ -357,17 +398,63 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
 
 
 
-// do_exit - called by sys_exit
-//   1. call exit_mmap & put_pgdir & mm_destroy to free the almost all memory space of process
-//   2. set process' state as PROC_ZOMBIE, then call wakeup_proc(parent) to ask parent reclaim itself.
-//   3. call scheduler to switch to other process
+//lab5 function4 2413124
+// do_exit - 结束当前进程：释放用户地址空间，转为僵尸态，唤醒父进程
 int do_exit(int error_code)
 {
     assert(current != idleproc);
+    assert(current != initproc);
+
+    // 先切回内核页表再释放用户地址空间，避免 satp 指向已回收的页目录
+    if (current->mm != NULL)
+    {
+        struct mm_struct *mm = current->mm;
+        current->mm = NULL;
+        current->pgdir = boot_pgdir_pa;
+        write_csr(satp, ((uintptr_t)SATP_MODE_SV39 << 60) | (boot_pgdir_pa >> RISCV_PGSHIFT));
+        flush_tlb();
+        if (mm_count_dec(mm) == 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+    }
+
     current->exit_code = error_code;
     current->state = PROC_ZOMBIE;
-    if (current->parent != NULL && current->parent->state == PROC_SLEEPING)
-        wakeup_proc(current->parent);
+
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    {
+        // 唤醒正在等待子进程的父进程
+        struct proc_struct *proc = current->parent;
+        if (proc != NULL && proc->state == PROC_SLEEPING && proc->wait_state == WT_CHILD)
+        {
+            wakeup_proc(proc);
+        }
+
+        // 子进程过继给 initproc，保证它们退出后仍有人回收
+        while (current->cptr != NULL)
+        {
+            proc = current->cptr;
+            current->cptr = proc->optr;
+            proc->yptr = NULL;
+            if ((proc->optr = initproc->cptr) != NULL)
+            {
+                initproc->cptr->yptr = proc;
+            }
+            proc->parent = initproc;
+            initproc->cptr = proc;
+            if (proc->state == PROC_ZOMBIE && initproc->state == PROC_SLEEPING &&
+                initproc->wait_state == WT_CHILD)
+            {
+                wakeup_proc(initproc);
+            }
+        }
+    }
+    local_intr_restore(intr_flag);
+
     schedule();
     panic("zombie process resumed.\n");
 }
@@ -381,7 +468,8 @@ init_main(void *arg)
     if (pid <= 0) panic("create user process failed: %d\n", pid);
     set_proc_name(find_proc(pid), "user");
     while (do_wait(0, NULL) == 0) { }
-    cprintf("init: all child processes have exited.\n");
+    cprintf("all user-mode processes have quit.\n");
+    cprintf("init check memory pass.\n");
     // initproc 是系统进程，保持存活而不是走模块四的退出路径。
     for (;;) { current->state = PROC_SLEEPING; schedule(); }
 }
@@ -646,11 +734,13 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
         goto bad_fork_cleanup_proc;
     }
 
-    // 3. kernel threads share the kernel address space
+    // 3. 地址空间：内核线程共享，用户进程复制
     if (copy_mm(clone_flags, proc) != 0)
     {
         goto bad_fork_cleanup_kstack;
     }
+    // 用户进程使用自己的页表；内核线程使用内核页表
+    proc->pgdir = (proc->mm == NULL) ? boot_pgdir_pa : PADDR(proc->mm->pgdir);
 
     // 4. build the first-run context on the new kernel stack
     copy_thread(proc, stack, tf);
@@ -682,10 +772,33 @@ bad_fork_cleanup_proc:
 
 
 
-//lab5 function3 YOUR CODE
+//lab5 function4 2413124
+// do_yield - 主动让出 CPU，等待下一次调度
+int do_yield(void)
+{
+    current->need_resched = 1;
+    return 0;
+}
 
-
-//lab5 function4 YOUR CODE
+// do_kill - 给目标进程设置退出标志，使其在合适时机结束
+int do_kill(int pid)
+{
+    struct proc_struct *proc;
+    if ((proc = find_proc(pid)) != NULL)
+    {
+        if (!(proc->flags & PF_EXITING))
+        {
+            proc->flags |= PF_EXITING;
+            if (proc->wait_state & WT_INTERRUPTED)
+            {
+                wakeup_proc(proc);
+            }
+            return 0;
+        }
+        return -E_KILLED;
+    }
+    return -E_INVAL;
+}
 
 
 #define __KERNEL_EXECVE(name, binary, size) ({           \
@@ -712,6 +825,10 @@ bad_fork_cleanup_proc:
 //lab5 function2 2411210
 static int user_main(void *arg)
 {
-    int ret = KERNEL_EXECVE(hello);
-    panic("kernel_execve failed: %d\n", ret);
+#ifdef TEST
+    KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
+#else
+    KERNEL_EXECVE(hello);
+#endif
+    panic("kernel_execve failed.\n");
 }

@@ -113,11 +113,12 @@ void interrupt_handler(struct trapframe *tf) {
         // 重新设置下一次时钟事件，否则只会收到一次时钟中断
         clock_set_next_event();
         ticks++;
+        // 时间片用完，请求一次调度，实现用户进程的轮转与抢占
+        if (current != NULL && current->state == PROC_RUNNABLE) {
+            current->need_resched = 1;
+        }
         if (ticks % TICK_NUM == 0) {
             print_ticks();
-            if (ticks / TICK_NUM == 5) {
-                sbi_shutdown();
-            }
         }
         break;
     case IRQ_S_SOFT:
