@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <unistd.h>
 
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
@@ -81,6 +82,43 @@ void kernel_thread_entry(void);
 void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
+//lab4 请补充你在lab4中的代码
+//LAB4 function2 2413124
+
+// alloc_proc - alloc a proc_struct and init all fields of proc_struct
+static struct proc_struct *
+alloc_proc(void)
+{
+    struct proc_struct *proc = kmalloc(sizeof(struct proc_struct));
+    if (proc != NULL)
+    {
+        // keep the PCB in a safe blank state, so later code never sees stale fields
+        proc->state = PROC_UNINIT;
+        proc->pid = -1;
+        proc->runs = 0;
+        proc->kstack = 0;
+        proc->need_resched = 0;
+        proc->parent = NULL;
+        proc->mm = NULL;
+        memset(&(proc->context), 0, sizeof(struct context));
+        proc->tf = NULL;
+        proc->pgdir = boot_pgdir_pa;
+        proc->flags = 0;
+        memset(proc->name, 0, sizeof(proc->name));
+        list_init(&proc->list_link);
+        list_init(&proc->hash_link);
+        proc->exit_code = 0;
+        proc->wait_state = 0;
+        proc->cptr = proc->yptr = proc->optr = NULL;
+    }
+    return proc;
+}
+
+
+
+//lab5 function2 YOUR CODE update alloc_proc
+
+
 // set_proc_name - set the name of proc
 char *
 set_proc_name(struct proc_struct *proc, const char *name)
@@ -96,6 +134,40 @@ get_proc_name(struct proc_struct *proc)
     static char name[PROC_NAME_LEN + 1];
     memset(name, 0, sizeof(name));
     return memcpy(name, proc->name, PROC_NAME_LEN);
+}
+
+// set_links - set the relation links of process
+static void
+set_links(struct proc_struct *proc)
+{
+    list_add(&proc_list, &(proc->list_link));
+    proc->yptr = NULL;
+    if ((proc->optr = proc->parent->cptr) != NULL)
+    {
+        proc->optr->yptr = proc;
+    }
+    proc->parent->cptr = proc;
+    nr_process++;
+}
+
+// remove_links - clean the relation links of process
+static void
+remove_links(struct proc_struct *proc)
+{
+    list_del(&(proc->list_link));
+    if (proc->optr != NULL)
+    {
+        proc->optr->yptr = proc->yptr;
+    }
+    if (proc->yptr != NULL)
+    {
+        proc->yptr->optr = proc->optr;
+    }
+    else
+    {
+        proc->parent->cptr = proc->optr;
+    }
+    nr_process--;
 }
 
 // get_pid - alloc a unique pid for process
@@ -142,6 +214,10 @@ get_pid(void)
 }
 
 
+
+
+
+
 // forkret -- the first kernel entry point of a new thread/process
 // NOTE: the addr of forkret is setted in copy_thread function
 //       after switch_to, the current proc will execute here.
@@ -156,6 +232,13 @@ static void
 hash_proc(struct proc_struct *proc)
 {
     list_add(hash_list + pid_hashfn(proc->pid), &(proc->hash_link));
+}
+
+// unhash_proc - delete proc from proc hash_list
+static void
+unhash_proc(struct proc_struct *proc)
+{
+    list_del(&(proc->hash_link));
 }
 
 // find_proc - find proc frome proc hash_list according to pid
@@ -176,6 +259,26 @@ find_proc(int pid)
     }
     return NULL;
 }
+
+//lab5 function2 YOUR CODE update kernel_thread
+// kernel_thread - create a kernel thread whose entry is fn(arg)
+int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
+{
+    struct trapframe tf;
+    memset(&tf, 0, sizeof(struct trapframe));
+
+    // kernel_thread_entry loads fn from s0 and arg from s1
+    tf.gpr.s0 = (uintptr_t)fn;
+    tf.gpr.s1 = (uintptr_t)arg;
+
+    // run in S mode after sret, restore interrupts but keep them off until sret
+    tf.status = (read_csr(sstatus) | SSTATUS_SPP | SSTATUS_SPIE) & ~SSTATUS_SIE;
+    tf.epc = (uintptr_t)kernel_thread_entry;
+
+    return do_fork(clone_flags | CLONE_VM, 0, &tf);
+}
+
+
 
 
 // setup_kstack - alloc pages with size KSTACKPAGE as process kernel stack
@@ -198,54 +301,30 @@ put_kstack(struct proc_struct *proc)
     free_pages(kva2page((void *)(proc->kstack)), KSTACKPAGE);
 }
 
-
-// do_exit - called by sys_exit
-//   1. call exit_mmap & put_pgdir & mm_destroy to free the almost all memory space of process
-//   2. set process' state as PROC_ZOMBIE, then call wakeup_proc(parent) to ask parent reclaim itself.
-//   3. call scheduler to switch to other process
-int do_exit(int error_code)
-{
-    panic("process exit!!.\n");
-}
-
-// init_main - the second kernel thread used to create user_main kernel threads
+// setup_pgdir - alloc one page as PDT
 static int
-init_main(void *arg)
+setup_pgdir(struct mm_struct *mm)
 {
-    cprintf("this initproc, pid = %d, name = \"%s\"\n", current->pid, get_proc_name(current));
-    cprintf("To U: \"%s\".\n", (const char *)arg);
-    cprintf("To U: \"en.., Bye, Bye. :)\"\n");
+    struct Page *page;
+    if ((page = alloc_page()) == NULL)
+    {
+        return -E_NO_MEM;
+    }
+    pde_t *pgdir = page2kva(page);
+    memcpy(pgdir, boot_pgdir_va, PGSIZE);
+
+    mm->pgdir = pgdir;
     return 0;
 }
 
-//LAB4 function2 2413124
-
-// alloc_proc - alloc a proc_struct and init all fields of proc_struct
-static struct proc_struct *
-alloc_proc(void)
+// put_pgdir - free the memory space of PDT
+static void
+put_pgdir(struct mm_struct *mm)
 {
-    struct proc_struct *proc = kmalloc(sizeof(struct proc_struct));
-    if (proc != NULL)
-    {
-        // keep the PCB in a safe blank state, so later code never sees stale fields
-        proc->state = PROC_UNINIT;
-        proc->pid = -1;
-        proc->runs = 0;
-        proc->kstack = 0;
-        proc->need_resched = 0;
-        proc->parent = NULL;
-        proc->mm = NULL;
-        memset(&(proc->context), 0, sizeof(struct context));
-        proc->tf = NULL;
-        proc->pgdir = boot_pgdir_pa;
-        proc->flags = 0;
-        memset(proc->name, 0, sizeof(proc->name));
-        list_init(&proc->list_link);
-        list_init(&proc->hash_link);
-    }
-    return proc;
+    free_page(kva2page(mm->pgdir));
 }
 
+//lab5 function3 YOUR CODE update copy_mm
 // copy_mm - for kernel threads in this lab, share the kernel address space
 static int
 copy_mm(uint32_t clone_flags, struct proc_struct *proc)
@@ -274,81 +353,37 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
     proc->context.sp = (uintptr_t)(proc->tf);
 }
 
-// kernel_thread - create a kernel thread whose entry is fn(arg)
-int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
+
+
+
+
+// do_exit - called by sys_exit
+//   1. call exit_mmap & put_pgdir & mm_destroy to free the almost all memory space of process
+//   2. set process' state as PROC_ZOMBIE, then call wakeup_proc(parent) to ask parent reclaim itself.
+//   3. call scheduler to switch to other process
+int do_exit(int error_code)
 {
-    struct trapframe tf;
-    memset(&tf, 0, sizeof(struct trapframe));
-
-    // kernel_thread_entry loads fn from s0 and arg from s1
-    tf.gpr.s0 = (uintptr_t)fn;
-    tf.gpr.s1 = (uintptr_t)arg;
-
-    // run in S mode after sret, restore interrupts but keep them off until sret
-    tf.status = (read_csr(sstatus) | SSTATUS_SPP | SSTATUS_SPIE) & ~SSTATUS_SIE;
-    tf.epc = (uintptr_t)kernel_thread_entry;
-
-    return do_fork(clone_flags | CLONE_VM, 0, &tf);
+    assert(current != idleproc);
+    current->exit_code = error_code;
+    current->state = PROC_ZOMBIE;
+    if (current->parent != NULL && current->parent->state == PROC_SLEEPING)
+        wakeup_proc(current->parent);
+    schedule();
+    panic("zombie process resumed.\n");
 }
 
-// do_fork - create a new thread from the current one
-int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
+// init_main - the second kernel thread used to create user_main kernel threads
+static int
+init_main(void *arg)
 {
-    int ret = -E_NO_FREE_PROC;
-    struct proc_struct *proc;
-
-    if (nr_process >= MAX_PROCESS)
-    {
-        goto fork_out;
-    }
-    ret = -E_NO_MEM;
-
-    // 1. allocate a blank PCB
-    if ((proc = alloc_proc()) == NULL)
-    {
-        goto fork_out;
-    }
-    proc->parent = current;
-
-    // 2. allocate a kernel stack for the new thread
-    if (setup_kstack(proc) != 0)
-    {
-        goto bad_fork_cleanup_proc;
-    }
-
-    // 3. kernel threads share the kernel address space
-    if (copy_mm(clone_flags, proc) != 0)
-    {
-        goto bad_fork_cleanup_kstack;
-    }
-
-    // 4. build the first-run context on the new kernel stack
-    copy_thread(proc, stack, tf);
-
-    // 5. add the PCB to the global list and hash table atomically
-    bool intr_flag;
-    local_intr_save(intr_flag);
-    {
-        proc->pid = get_pid();
-        hash_proc(proc);
-        list_add(&proc_list, &(proc->list_link));
-        nr_process++;
-    }
-    local_intr_restore(intr_flag);
-
-    // 6. make it runnable, 7. return its pid
-    wakeup_proc(proc);
-    ret = proc->pid;
-
-fork_out:
-    return ret;
-
-bad_fork_cleanup_kstack:
-    put_kstack(proc);
-bad_fork_cleanup_proc:
-    kfree(proc);
-    goto fork_out;
+    cprintf("this initproc, pid = %d, name = \"%s\"\n", current->pid, get_proc_name(current));
+    cprintf("To U: \"%s\".\n", (const char *)arg);
+    cprintf("To U: \"en.., Bye, Bye. :)\"\n");
+    return 0;
 }
+
+
+//lab5 function2 YOUR CODE
 
 // proc_init - set up idleproc by reusing the current execution context and
 //             create the first kernel thread initproc
@@ -426,3 +461,93 @@ proc_run(struct proc_struct *proc)
         local_intr_restore(intr_flag);
     }
 }
+
+// do_fork - create a new thread from the current one
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
+{
+    int ret = -E_NO_FREE_PROC;
+    struct proc_struct *proc;
+
+    if (nr_process >= MAX_PROCESS)
+    {
+        goto fork_out;
+    }
+    ret = -E_NO_MEM;
+
+    // 1. allocate a blank PCB
+    if ((proc = alloc_proc()) == NULL)
+    {
+        goto fork_out;
+    }
+    proc->parent = current;
+
+    // 2. allocate a kernel stack for the new thread
+    if (setup_kstack(proc) != 0)
+    {
+        goto bad_fork_cleanup_proc;
+    }
+
+    // 3. kernel threads share the kernel address space
+    if (copy_mm(clone_flags, proc) != 0)
+    {
+        goto bad_fork_cleanup_kstack;
+    }
+
+    // 4. build the first-run context on the new kernel stack
+    copy_thread(proc, stack, tf);
+
+    // 5. add the PCB to the global list and hash table atomically
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    {
+        proc->pid = get_pid();
+        hash_proc(proc);
+        list_add(&proc_list, &(proc->list_link));
+        nr_process++;
+    }
+    local_intr_restore(intr_flag);
+
+    // 6. make it runnable, 7. return its pid
+    wakeup_proc(proc);
+    ret = proc->pid;
+
+fork_out:
+    return ret;
+
+bad_fork_cleanup_kstack:
+    put_kstack(proc);
+bad_fork_cleanup_proc:
+    kfree(proc);
+    goto fork_out;
+}
+
+
+
+//lab5 function3 YOUR CODE
+
+
+//lab5 function4 YOUR CODE
+
+
+#define __KERNEL_EXECVE(name, binary, size) ({           \
+    cprintf("kernel_execve: pid = %d, name = \"%s\".\n", \
+            current->pid, name);                         \
+    kernel_execve(name, binary, (size_t)(size));         \
+})
+
+#define KERNEL_EXECVE(x) ({                                    \
+    extern unsigned char _binary_obj___user_##x##_out_start[], \
+        _binary_obj___user_##x##_out_size[];                   \
+    __KERNEL_EXECVE(#x, _binary_obj___user_##x##_out_start,    \
+                    _binary_obj___user_##x##_out_size);        \
+})
+
+#define __KERNEL_EXECVE2(x, xstart, xsize) ({   \
+    extern unsigned char xstart[], xsize[];     \
+    __KERNEL_EXECVE(#x, xstart, (size_t)xsize); \
+})
+
+#define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
+
+
+//lab5 function2 YOUR CODE

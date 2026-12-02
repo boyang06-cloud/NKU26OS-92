@@ -1,10 +1,4 @@
 #include <defs.h>
-#include <intr.h>
-#include <kdebug.h>
-#include <kmonitor.h>
-#include <pmm.h>
-#include <slub.h>
-#include <slub_test.h>
 #include <stdio.h>
 #include <string.h>
 #include <console.h>
@@ -36,14 +30,7 @@ int kern_init(void)
 
     // grade_backtrace();
 
-    pmm_init();  // init physical memory management
-    slub_init(); // init object allocation after the physical page allocator
-    slub_test(); // verify object allocation and release before entering idle loop
-
-#ifdef BUDDY_TEST
-    extern void buddy_test(void);
-    buddy_test();
-#endif
+    pmm_init(); // init physical memory management
 
     pic_init(); // init interrupt controller
     idt_init(); // init interrupt descriptor table
