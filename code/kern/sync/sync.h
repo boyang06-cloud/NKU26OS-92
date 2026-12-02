@@ -1,4 +1,4 @@
-#ifndef __KERN_SYNC_SYNC_H__
+ #ifndef __KERN_SYNC_SYNC_H__
 #define __KERN_SYNC_SYNC_H__
 
 #include <defs.h>

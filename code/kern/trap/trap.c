@@ -135,6 +135,11 @@ void interrupt_handler(struct trapframe *tf) {
 
 void exception_handler(struct trapframe *tf) {
     switch (tf->cause) {
+    //lab5 function1 2411210
+    case CAUSE_USER_ECALL:
+        tf->epc += 4; // ecall 是 32 位指令，返回后继续执行下一条指令。
+        syscall();
+        break;
     case CAUSE_ILLEGAL_INSTRUCTION:
         cprintf("Illegal instruction at 0x%016lx\n", tf->epc);
         // 跳过这条非法指令，避免返回后反复触发同一个异常
@@ -154,7 +159,6 @@ void exception_handler(struct trapframe *tf) {
 
 
 
-//lab5 function1 YOUR CODE update exception_handler
 
 
 static inline void trap_dispatch(struct trapframe *tf)
