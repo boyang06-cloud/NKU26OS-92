@@ -485,8 +485,15 @@ static bool mapped_user_range(struct mm_struct *mm, uintptr_t addr, size_t len, 
     uintptr_t end = addr + len;
     for (uintptr_t p = ROUNDDOWN(addr, PGSIZE); p < end; p += PGSIZE) {
         pte_t *pte = get_pte(mm->pgdir, p, 0);
-        if (pte == NULL || (*pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U) ||
-            !(*pte & (write ? PTE_W : PTE_R))) return 0;
+        if (pte == NULL || (*pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U))
+            return 0;
+        if (write && !(*pte & PTE_W)) {
+            // 写参数若处于 COW 只读共享态，在进入关中断临界区前先完成写时复制
+            if (!(*pte & PTE_COW) || do_pgfault(mm, CAUSE_STORE_PAGE_FAULT, p) != 0)
+                return 0;
+        } else if (!write && !(*pte & PTE_R)) {
+            return 0;
+        }
     }
     return 1;
 }

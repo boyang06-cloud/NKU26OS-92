@@ -424,20 +424,37 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
             }
             uint32_t perm = (*ptep & PTE_USER);
             struct Page *page = pte2page(*ptep);
-            struct Page *npage = alloc_page();
-            if (npage == NULL)
+            if (share)
             {
-                return -E_NO_MEM;
+                if ((perm & PTE_W) || (*ptep & PTE_COW))
+                {
+                    perm = (perm & ~PTE_W) | PTE_COW;
+                    int ret = page_insert(from, page, start, perm);
+                    if (ret != 0)
+                    {
+                        return ret;
+                    }
+                }
+                int ret = page_insert(to, page, start, perm);
+                if (ret != 0)
+                {
+                    return ret;
+                }
             }
-            if (!share)
+            else
             {
+                struct Page *npage = alloc_page();
+                if (npage == NULL)
+                {
+                    return -E_NO_MEM;
+                }
                 memcpy(page2kva(npage), page2kva(page), PGSIZE);
-            }
-            int ret = page_insert(to, npage, start, perm);
-            if (ret != 0)
-            {
-                free_page(npage);
-                return ret;
+                int ret = page_insert(to, npage, start, perm);
+                if (ret != 0)
+                {
+                    free_page(npage);
+                    return ret;
+                }
             }
         }
         start += PGSIZE;

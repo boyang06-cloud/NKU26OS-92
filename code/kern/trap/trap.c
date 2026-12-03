@@ -15,6 +15,7 @@
 #include <sched.h>
 #include <sync.h>
 #include <sbi.h>
+#include <proc.h>
 
 #define TICK_NUM 100
 
@@ -149,6 +150,22 @@ void exception_handler(struct trapframe *tf) {
     case CAUSE_BREAKPOINT:
         cprintf("Breakpoint at 0x%016lx\n", tf->epc);
         tf->epc += insn_length(tf->epc);
+        break;
+    case CAUSE_FETCH_PAGE_FAULT:
+    case CAUSE_LOAD_PAGE_FAULT:
+    case CAUSE_STORE_PAGE_FAULT:
+        if (current != NULL && current->mm != NULL &&
+            do_pgfault(current->mm, tf->cause, tf->tval) == 0)
+        {
+            break;
+        }
+        if (trap_in_kernel(tf))
+        {
+            print_trapframe(tf);
+            panic("unhandled page fault in kernel at 0x%016lx\n", tf->tval);
+        }
+        cprintf("killed by page fault at 0x%016lx (cause %lu)\n", tf->tval, tf->cause);
+        do_exit(-E_KILLED);
         break;
     default:
         print_trapframe(tf);
