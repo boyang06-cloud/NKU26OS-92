@@ -337,5 +337,158 @@ int do_kill(int pid);
 ## do_kill
 
 找到目标且未设置 PF_EXITING 时置位并返回 0；目标在可中断等待时唤醒；已退出返回 -E_KILLED；找不到返回 -E_INVAL。
-````
+
+---
+
+# Challenge：Copy on Write (COW) 机制与 Dirty COW 模拟
+
+````markdown
+[PROMPT]
+
+**任务**：修改以下实际文件并新增用户态测试程序，在 uCore 中实现 Copy-on-Write (COW) 写时复制机制、Dirty COW（CVE-2016-5195）竞态模拟与修复验证，以及完整的内核与用户态测试：
+
+1. `kern/mm/mmu.h`：利用 RISC-V 页表项软件保留位定义 `PTE_COW` 标志位。
+2. `kern/mm/pmm.c`：完善 `copy_range` 的共享映射路径，使可写/COW 页转为只读并标记 `PTE_COW`，父子进程共享同一物理页。
+3. `kern/mm/vmm.h` 与 `kern/mm/vmm.c`：在 `dup_mmap` 中启用 COW 共享模式；声明并实现 `do_pgfault` 写时复制缺页处理；实现内核自检 `check_cow` 与 `check_dirty_cow` 并在 `check_vmm` 中调用。
+4. `kern/trap/trap.c`：在 `exception_handler` 中接入缺页异常分发，调用 `do_pgfault` 处理合法的 COW 写缺页，无法处理时按特权级终止用户进程或触发内核 panic。
+5. `kern/process/proc.c`：更新 `mapped_user_range`，当系统调用（如 `do_wait`）传入的可写用户缓冲区处于 COW 只读共享态时，在进入关中断临界区前先完成写时复制。
+6. `user/cowtest.c`：新增用户态 COW 测试程序，验证基本写时复制隔离、多进程（父/子/孙三方）共享写入以及只读段写保护。
+
+**操作要求**：
+- 你必须在项目中修改实际文件，而不是仅展示代码。
+- 保留已有的模块一至模块四逻辑和既有注释，仅在对应位置扩展 COW 相关实现与测试，不破坏原有 `fork`/`exec`/`wait`/`exit` 等基础功能。
+- 可以添加仅供本模块内部使用的 `static` 辅助函数和必要的中文注释。
+- 完成后编译并通过内核自检（`check_cow`、`check_dirty_cow`）与用户态测试（`cowtest`），确保无物理页泄漏。
+
+**输出要求**：直接进行文件操作，严格依据下面 `[RELY]`、`[GUARANTEE]`、`[SPECIFICATION]` 中的真实工程定义完成实现，不得引入与工程不符的宏或接口。
+
+[RELY]
+
+// 宏定义（均来自工程真实头文件）
+- 页与地址常量：`PGSIZE` (4096)、`PTSIZE`、`USER_ACCESS(start, end)`、`ROUNDDOWN(a, n)`。
+- RISC-V PTE 标志位（`kern/mm/mmu.h`）：`PTE_V` (0x001)、`PTE_R` (0x002)、`PTE_W` (0x004)、`PTE_X` (0x008)、`PTE_U` (0x010)、`PTE_SOFT` (0x300)、`PTE_USER` (`PTE_R | PTE_W | PTE_X | PTE_U | PTE_V`，不含 `PTE_COW`)；新增 `PTE_COW` (0x100，使用软件保留位 bit 8)。
+- VMA 权限与属性标志（`kern/mm/vmm.h`）：`VM_READ`、`VM_WRITE`、`VM_EXEC`、`VM_STACK`。
+- 缺页异常原因码：`CAUSE_FETCH_PAGE_FAULT`、`CAUSE_LOAD_PAGE_FAULT`、`CAUSE_STORE_PAGE_FAULT`。
+- 错误码：`E_INVAL`、`E_NO_MEM`、`E_KILLED`。
+
+// 数据结构与全局变量
+- `struct mm_struct`（含 `mmap_list`、`pgdir`、`mm_lock` 等）、`struct vma_struct`（含 `vm_start`、`vm_end`、`vm_flags`）、`struct Page`、`struct trapframe`（含 `cause`、`tval`、`epc` 等）。
+- 全局变量：`current`、`pgfault_num`、`boot_pgdir_va`。
+
+// 可用函数
+- 页表与物理页管理：`get_pte`、`page_insert`、`alloc_page`、`free_page`、`page2kva`、`pte2page`、`kva2page`、`page_ref`、`page_ref_inc`、`page_ref_dec`、`nr_free_pages`。
+- 虚拟内存管理：`mm_create`、`mm_destroy`、`mm_map`、`exit_mmap`、`find_vma`、`lock_mm`、`unlock_mm`、`user_mem_check`、`pgdir_alloc_page`。
+- 异常与进程控制：`trap_in_kernel`、`print_trapframe`、`do_exit`、`panic`、`cprintf`。
+
+[GUARANTEE]
+
+必须实现或修改的主要接口：
+
+```c
+// kern/mm/mmu.h
+#define PTE_COW 0x100
+
+// kern/mm/pmm.c
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
+
+// kern/mm/vmm.h & kern/mm/vmm.c
+int dup_mmap(struct mm_struct *to, struct mm_struct *from);
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr);
+
+// kern/trap/trap.c
+void exception_handler(struct trapframe *tf);
+
+// kern/process/proc.c
+static bool mapped_user_range(struct mm_struct *mm, uintptr_t addr, size_t len, bool write);
 ```
+
+内核自检与用户态测试：
+- 在 `kern/mm/vmm.c` 中新增 `static void check_cow(void)` 与 `static void check_dirty_cow(void)`，并在 `check_vmm()` 中调用。
+- 新增 `user/cowtest.c`，包含基本 COW 隔离、三方共享 COW 与只读段写保护三类用户态测试。
+
+你可以根据需要添加：
+- 仅在单文件内部使用的 `static` 辅助函数（如 `alloc_test_mm`、`free_test_mm`）。
+- 必要的中文说明注释。
+
+[SPECIFICATION]
+
+## copy_range
+**Pre-Condition**：
+- `start` 与 `end` 均按 `PGSIZE` 对齐，且 `[start, end)` 位于合法用户地址空间内。
+- `from` 与 `to` 为有效的页目录指针。
+
+**Post-Condition**：
+- `[start, end)` 内所有在 `from` 中有效的页面均在 `to` 中建立映射；若中间级页表不存在，按 `PTSIZE` 跳过空洞区间。
+
+  **Case 1（`share == true`，COW 共享路径）**：
+  - 当源页表项具有 `PTE_W` 或已带有 `PTE_COW` 时，清除 `PTE_W` 并置位 `PTE_COW`，同步更新父进程页表映射（触发 TLB 刷新），再以相同权限将同一物理页插入子进程页表，使物理页引用计数增加。
+  - 当源页为本身只读且非 COW 的页面（如 `.text`/`.rodata`）时，保持无 `PTE_W` 且不附加 `PTE_COW`，直接共享映射给子进程。
+
+  **Case 2（`share == false`，传统深拷贝路径）**：
+  - 保留原有逐页分配新物理页、拷贝页内容并按原权限映射到子进程的逻辑；分配或映射失败时释放新页并返回错误码。
+
+**Requirements**：
+- 页表权限修改必须通过 `page_insert` 完成，以保证物理页引用计数与 TLB 一致性。
+
+## dup_mmap
+**Pre-Condition**：
+- `to` 和 `from` 均为有效的 `mm_struct` 指针。
+
+**Post-Condition**：
+- 复制 `from` 的全部 VMA 到 `to`，并以 `share = 1` 调用 `copy_range` 启用 COW 共享映射；任一步失败返回 `-E_NO_MEM`。
+
+## do_pgfault
+**Pre-Condition**：
+- `mm` 为当前或目标进程的地址空间，`error_code` 为异常原因码，`addr` 为触发缺页的虚拟地址。
+
+**Post-Condition**：
+- 仅对合法的 COW 写缺页完成物理页私有化并恢复写权限，递增 `pgfault_num` 并返回 0；其余非法访问均返回负错误码且不修改页表。
+
+  **Case 1（非法访问或非写缺页）**：
+  - 若 `mm == NULL`、`error_code != CAUSE_STORE_PAGE_FAULT`、未命中任何 VMA、目标 VMA 不具备 `VM_WRITE`，或访问落入 `VM_STACK` 的最低保护页（`addr < vma->vm_start + PGSIZE`），直接返回 `-E_INVAL`。
+
+  **Case 2（并发路径已恢复写权限）**：
+  - 在持有 `mm_lock` 后重新检查页表项；若页表项无效返回 `-E_INVAL`；若已具备 `PTE_W` 说明已被并发路径处理完毕，直接解锁返回 0。
+
+  **Case 3（非 COW 只读页写入）**：
+  - 若页表项不具备 `PTE_COW`（例如只读代码段或只读数据段），拒绝写入并解锁返回 `-E_INVAL`。
+
+  **Case 4（共享 COW 页写入，`page_ref(page) > 1`）**：
+  - 分配新物理页（不足则返回 `-E_NO_MEM`），将原页内容完整复制到新页，清除 `PTE_COW` 并恢复 `PTE_W` 后映射到当前进程页表；原共享页引用计数自动减 1。
+
+  **Case 5（独占 COW 页原地升级，`page_ref(page) == 1`）**：
+  - 物理页仅剩当前进程持有时，无需分配新页，直接原地清除 `PTE_COW`、恢复 `PTE_W` 并更新页表与 TLB。
+
+**Requirements**：
+- 页表检查、引用计数判断与页表更新必须在 `lock_mm(mm)` / `unlock_mm(mm)` 临界区内完成，确保原子性与并发安全。
+
+## exception_handler
+**Pre-Condition**：
+- `tf` 为有效的异常现场，记录了 `cause` 与 `tval`。
+
+**Post-Condition**：
+- 遇到 `CAUSE_FETCH_PAGE_FAULT`、`CAUSE_LOAD_PAGE_FAULT`、`CAUSE_STORE_PAGE_FAULT` 时，若 `current != NULL && current->mm != NULL` 且 `do_pgfault(current->mm, tf->cause, tf->tval) == 0`，正常返回继续执行原指令。
+- 若缺页处理失败：来自内核态则打印现场并 `panic`；来自用户态则打印缺页地址与原因码，并调用 `do_exit(-E_KILLED)` 终止进程。
+
+## mapped_user_range
+**Pre-Condition**：
+- 在内核代表用户进程读写用户指针参数（如 `do_wait` 写回退出码）之前调用，此时尚未进入关中断临界区。
+
+**Post-Condition**：
+- 检查 `[addr, addr + len)` 落在合法 VMA 且对应页已映射为用户页；若 `write` 为真且目标页无 `PTE_W` 但带有 `PTE_COW`，主动调用 `do_pgfault(mm, CAUSE_STORE_PAGE_FAULT, p)` 完成写时复制；失败返回 0，全部通过返回 1。
+
+**Requirements**：
+- 避免内核在关中断临界区内写入用户态 COW 只读页时触发嵌套缺页异常。
+
+## check_cow 与 check_dirty_cow
+**Pre-Condition**：
+- 物理内存管理与虚拟内存管理已完成初始化，在 `check_vmm()` 中执行。
+
+**Post-Condition**：
+- `check_cow` 验证 COW 有限状态机的全部关键转换：可写页经 `dup_mmap` 转为只读共享 + `PTE_COW`、只读页不带 `PTE_COW`、子进程写入（`ref == 2`）触发复制拷贝、父进程写入（`ref == 1`）触发原地升级、非法写只读页与读缺页均返回 `-E_INVAL`，退出后空闲页数完全恢复。
+- `check_dirty_cow` 模拟 CVE-2016-5195 竞态窗口（强制 COW 丢弃写校验标志后，并发 `madvise` 回退为共享只读底层页导致写穿），并验证加 `mm_lock` 且重试路径保持写权限与独占所有权校验的修复方案可保护底层只读页不被篡改，退出后空闲页数完全恢复。
+
+## user/cowtest.c
+**Post-Condition**：
+- 依次验证：父子进程对 `.data`、`.bss` 与用户栈写入的数据隔离及 `ref == 1` 原地升级；父/子/孙三进程共享同一页依次写入的引用计数递减（3 → 2 → 1）与数据隔离；子进程尝试写入 `.rodata` 只读常量时被缺页异常杀死且父进程原值完好。全部通过后输出 `cowtest pass.`。
+````
