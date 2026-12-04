@@ -85,6 +85,8 @@ void switch_to(struct context *from, struct context *to);
 //lab4 请补充你在lab4中的代码
 //LAB4 function2 2413124
 
+//lab5 function2 2411210 更新 alloc_proc
+
 // alloc_proc - 分配进程控制块并初始化其全部字段
 static struct proc_struct *
 alloc_proc(void)
@@ -116,7 +118,7 @@ alloc_proc(void)
 
 
 
-//lab5 function2 2411210 更新 alloc_proc
+
 
 
 // set_proc_name - set the name of proc
@@ -832,6 +834,7 @@ int do_kill(int pid)
 //lab5 function2 2411210
 static int user_main(void *arg)
 {
+    //从编译进镜像的用户程序中取出目标二进制，然后调用 kernel_execve
 #ifdef TEST
     KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
 #else
