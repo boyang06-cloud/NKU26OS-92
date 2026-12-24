@@ -87,7 +87,7 @@ size_t nr_free_pages(void)
     return ret;
 }
 
-//lab2 请补充你在lab2中的代码
+// Lab2: 根据 DTB 初始化物理页并建立空闲页链表
 static void page_init(void) {
     extern char end[];
 
@@ -168,8 +168,6 @@ static void enable_paging(void)
 {
     write_csr(satp, 0x8000000000000000 | (boot_pgdir_pa >> RISCV_PGSHIFT));
 }
-
-
 
 // boot_map_segment - setup&enable the paging mechanism
 // parameters
@@ -305,15 +303,17 @@ struct Page *get_page(pde_t *pgdir, uintptr_t la, pte_t **ptep_store)
 static inline void page_remove_pte(pde_t *pgdir, uintptr_t la, pte_t *ptep)
 {
     if (*ptep & PTE_V)
-    {
-        struct Page *page = pte2page(*ptep);
-        page_ref_dec(page);
-        if (page_ref(page) == 0)
-        {
+    { //(1) check if this page table entry is
+        struct Page *page =
+            pte2page(*ptep); //(2) find corresponding page to pte
+        page_ref_dec(page);  //(3) decrease page reference
+        if (page_ref(page) ==
+            0)
+        { //(4) and free this page when page reference reachs 0
             free_page(page);
         }
-        *ptep = 0;
-        tlb_invalidate(pgdir, la);
+        *ptep = 0;                 //(5) clear second page table entry
+        tlb_invalidate(pgdir, la); //(6) flush tlb
     }
 }
 
@@ -399,8 +399,51 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
     } while (d1start != 0 && d1start < end);
 }
 
+// Lab4: 删除和插入页映射
+void page_remove(pde_t *pgdir, uintptr_t la)
+{
+    pte_t *ptep = get_pte(pgdir, la, 0);
+    if (ptep != NULL) {
+        page_remove_pte(pgdir, la, ptep);
+    }
+}
 
-//lab5 function3 2413124
+int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
+{
+    pde_t *pdep = &pgdir[PDX1(la)];
+    bool had_directory = (*pdep & PTE_V) != 0;
+    pte_t *ptep = get_pte(pgdir, la, 1);
+    if (ptep == NULL) {
+        // get_pte 可能在失败前已分配第一级中间页表，需要回收。
+        if (!had_directory && (*pdep & PTE_V)) {
+            struct Page *table = pde2page(*pdep);
+            *pdep = 0;
+            tlb_invalidate(pgdir, la);
+            set_page_ref(table, 0);
+            free_page(table);
+        }
+        return -E_NO_MEM;
+    }
+
+    if (*ptep & PTE_V) {
+        if (pte2page(*ptep) != page) {
+            page_remove_pte(pgdir, la, ptep);
+            page_ref_inc(page);
+        }
+    } else {
+        page_ref_inc(page);
+    }
+
+    // Sv39 叶页表项需要读或执行权限，可写时也必须可读。
+    if (!(perm & (PTE_R | PTE_X)) || (perm & PTE_W)) {
+        perm |= PTE_R;
+    }
+    *ptep = pte_create(page2ppn(page), perm);
+    tlb_invalidate(pgdir, la);
+    return 0;
+}
+
+// Lab5: 复制用户地址空间
 // copy_range - 把 from 页表中 [start, end) 的映射和页内容复制到 to
 int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
 {
@@ -461,63 +504,6 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
     } while (start != 0 && start < end);
     return 0;
 }
-
-
-//lab4 请补充你在lab4中的代码
-// Lab4 模块一：虚拟内存页操作 2411210
-
-void page_remove(pde_t *pgdir, uintptr_t la)
-{
-    pte_t *ptep = get_pte(pgdir, la, 0);
-    if (ptep != NULL) {
-        page_remove_pte(pgdir, la, ptep);
-    }
-}
-
-int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
-{
-    pde_t *pdep = &pgdir[PDX1(la)];
-    bool had_directory = (*pdep & PTE_V) != 0;
-    pte_t *ptep = get_pte(pgdir, la, 1);
-    if (ptep == NULL) {
-        // get_pte 可能在失败前已分配第一级中间页表，需要回收。
-        if (!had_directory && (*pdep & PTE_V)) {
-            struct Page *table = pde2page(*pdep);
-            *pdep = 0;
-            tlb_invalidate(pgdir, la);
-            set_page_ref(table, 0);
-            free_page(table);
-        }
-        return -E_NO_MEM;
-    }
-
-    if (*ptep & PTE_V) {
-        if (pte2page(*ptep) != page) {
-            page_remove_pte(pgdir, la, ptep);
-            page_ref_inc(page);
-        }
-    } else {
-        page_ref_inc(page);
-    }
-
-    // Sv39 叶页表项需要读或执行权限，可写时也必须可读。
-    if (!(perm & (PTE_R | PTE_X)) || (perm & PTE_W)) {
-        perm |= PTE_R;
-    }
-    *ptep = pte_create(page2ppn(page), perm);
-    tlb_invalidate(pgdir, la);
-    return 0;
-}
-
-
-
-
-
-
-
-
-
-
 
 // invalidate a TLB entry, but only if the page tables being
 // edited are the ones currently in use by the processor.
@@ -588,7 +574,8 @@ static void check_pgdir(void)
     assert((ptep = get_pte(boot_pgdir_va, PGSIZE, 0)) != NULL);
     assert(*ptep & PTE_U);
     assert(*ptep & PTE_W);
-    // Sv39 规定非叶页表项 U=0，用户权限只放在叶项上，故不再检查 boot_pgdir_va[0] 的 U 位
+    // Sv39 非叶页表项的 U 位必须为零，用户访问权限由叶项控制。
+    assert(!(boot_pgdir_va[0] & PTE_U));
     assert(page_ref(p2) == 1);
 
     assert(page_insert(boot_pgdir_va, p1, PGSIZE, 0) == 0);

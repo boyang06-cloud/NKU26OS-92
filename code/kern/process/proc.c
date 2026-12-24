@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <unistd.h>
+#include <sbi.h>
 
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
@@ -82,11 +83,7 @@ void kernel_thread_entry(void);
 void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
-//lab4 请补充你在lab4中的代码
-//LAB4 function2 2413124
-
-//lab5 function2 2411210 更新 alloc_proc
-
+//lab6 function1-1 2411210 update alloc_proc
 // alloc_proc - 分配进程控制块并初始化其全部字段
 static struct proc_struct *
 alloc_proc(void)
@@ -112,14 +109,17 @@ alloc_proc(void)
         proc->exit_code = 0;
         proc->wait_state = 0;
         proc->cptr = proc->yptr = proc->optr = NULL;
+
+        // Lab6: 新进程由 wakeup_proc 入队，首次入队时再分配时间片。
+        proc->rq = NULL;
+        list_init(&proc->run_link);
+        proc->time_slice = 0;
+        skew_heap_init(&proc->lab6_run_pool);
+        proc->lab6_stride = 0;
+        proc->lab6_priority = 1;
     }
     return proc;
 }
-
-
-
-
-
 
 // set_proc_name - set the name of proc
 char *
@@ -215,11 +215,6 @@ get_pid(void)
     return last_pid;
 }
 
-
-
-
-
-
 // forkret -- the first kernel entry point of a new thread/process
 // NOTE: the addr of forkret is setted in copy_thread function
 //       after switch_to, the current proc will execute here.
@@ -279,9 +274,6 @@ int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
 
     return do_fork(clone_flags | CLONE_VM, 0, &tf);
 }
-
-
-
 
 // setup_kstack - 分配 KSTACKPAGE 个页作为进程的内核栈
 static int
@@ -348,7 +340,7 @@ copy_mm(uint32_t clone_flags, struct proc_struct *proc)
         return 0;
     }
 
-    // 普通 fork：新建 mm，复制 VMA 和页内容
+    // 普通 fork：新建 mm，复制 VMA 并按写时复制策略共享用户页
     if ((mm = mm_create()) == NULL)
     {
         return -E_NO_MEM;
@@ -395,10 +387,6 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
     proc->context.ra = (uintptr_t)forkret;
     proc->context.sp = (uintptr_t)(proc->tf);
 }
-
-
-
-
 
 //lab5 function4 2413124
 // do_exit - 结束当前进程：释放用户地址空间，转为僵尸态，唤醒父进程
@@ -471,13 +459,15 @@ init_main(void *arg)
     set_proc_name(find_proc(pid), "user");
     while (do_wait(0, NULL) == 0) { }
     cprintf("all user-mode processes have quit.\n");
+    // 回收结束后，只剩下 idle 和 init，进程链表上只有 init。
+    assert(nr_process == 2 && initproc->cptr == NULL);
+    assert(list_next(&proc_list) == &initproc->list_link);
+    assert(list_prev(&proc_list) == &initproc->list_link);
+    assert(initproc->rq == NULL && idleproc->rq == NULL);
     cprintf("init check memory pass.\n");
-    // initproc 是系统进程，保持存活而不是走模块四的退出路径。
-    for (;;) { current->state = PROC_SLEEPING; schedule(); }
+    sbi_shutdown();
+    panic("SBI shutdown failed.\n");
 }
-
-
-//lab5 function2 2411210
 
 /* 用户指针不仅要落在合法 VMA 内，还必须已经映射到用户页。 */
 static bool mapped_user_range(struct mm_struct *mm, uintptr_t addr, size_t len, bool write)
@@ -518,7 +508,7 @@ int do_wait(int pid, int *code_store)
             unhash_proc(child);
             remove_links(child);
             local_intr_restore(intr_flag);
-            // 模块四尚未接管退出清理时，在回收僵尸进程时释放其地址空间。
+            // do_exit 通常已经释放了地址空间。
             if (child->mm != NULL && mm_count_dec(child->mm) == 0) {
                 exit_mmap(child->mm);
                 put_pgdir(child->mm);
@@ -540,7 +530,9 @@ int do_wait(int pid, int *code_store)
     }
 }
 
-/* 将 ELF 内容复制到新页表对应的物理页，加载失败时旧地址空间不变。 */
+/* 将 ELF 内容复制到新页表对应的物理页，加载失败时旧地址空间不变。
+   建立新的页表和用户栈，装入代码段与数据段，并把 trapframe 配置成一个可以从用户入口地址开始执行的状态
+*/
 static int load_icode(unsigned char *binary, size_t size)
 {
     if (size < sizeof(struct elfhdr)) return -E_INVAL_ELF;
@@ -613,6 +605,7 @@ bad:
     return ret;
 }
 
+// 清理旧的 mm，调用 load_icode 装入 ELF 程序，并更新进程名称和执行上下文
 int do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
 {
     if (name == NULL || binary == NULL || len == 0 || size == 0 || size > 8 * 1024 * 1024)
@@ -687,8 +680,6 @@ void proc_init(void)
 void
 cpu_idle(void)
 {
-    // The timer handler does not request scheduling, so start initproc here.
-    current->need_resched = 1;
     while (1)
     {
         if (current->need_resched)
@@ -779,8 +770,6 @@ bad_fork_cleanup_proc:
     goto fork_out;
 }
 
-
-
 //lab5 function4 2413124
 // do_yield - 主动让出 CPU，等待下一次调度
 int do_yield(void)
@@ -809,7 +798,6 @@ int do_kill(int pid)
     return -E_INVAL;
 }
 
-
 #define __KERNEL_EXECVE(name, binary, size) ({           \
     cprintf("kernel_execve: pid = %d, name = \"%s\".\n", \
             current->pid, name);                         \
@@ -830,7 +818,6 @@ int do_kill(int pid)
 
 #define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
 
-
 //lab5 function2 2411210
 static int user_main(void *arg)
 {
@@ -841,4 +828,14 @@ static int user_main(void *arg)
     KERNEL_EXECVE(hello);
 #endif
     panic("kernel_execve failed.\n");
+}
+
+// For lab6, set the process's priority (bigger value will get more CPU time)
+void lab6_set_priority(uint32_t priority)
+{
+    cprintf("set priority to %d\n", priority);
+    if (priority == 0)
+        current->lab6_priority = 1;
+    else
+        current->lab6_priority = priority;
 }

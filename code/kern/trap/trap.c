@@ -17,17 +17,6 @@
 #include <sbi.h>
 #include <proc.h>
 
-#define TICK_NUM 100
-
-static void print_ticks()
-{
-    cprintf("%d ticks\n", TICK_NUM);
-#ifdef DEBUG_GRADE
-    cprintf("End of Test.\n");
-    panic("EOT: kernel seems ok.");
-#endif
-}
-
 /* idt_init - initialize IDT to each of the entry points in kern/trap/vectors.S */
 void idt_init(void)
 {
@@ -50,7 +39,6 @@ bool trap_in_kernel(struct trapframe *tf)
 void print_trapframe(struct trapframe *tf)
 {
     cprintf("trapframe at %p\n", tf);
-    // cprintf("trapframe at 0x%x\n", tf);
     print_regs(&tf->gpr);
     cprintf("  status   0x%08x\n", tf->status);
     cprintf("  epc      0x%08x\n", tf->epc);
@@ -94,17 +82,13 @@ void print_regs(struct pushregs *gpr)
     cprintf("  t6       0x%08x\n", gpr->t6);
 }
 
-extern struct mm_struct *check_mm_struct;
-
-//lab3 请补充你在lab3中的代码
-//lab3 function2 2413124
-
 // 返回 epc 处指令的长度：低两位为 11 是 32 位指令，否则是 16 位压缩指令
 static inline size_t insn_length(uintptr_t epc) {
     uint16_t insn = *(uint16_t *)epc;
     return (insn & 0x3) == 0x3 ? 4 : 2;
 }
 
+//lab6 function1-2 2411210 update interrupt_handler
 void interrupt_handler(struct trapframe *tf) {
     // scause 最高位是中断标志，这里只取低位的异常/中断号
     uintptr_t cause = tf->cause & ~((uintptr_t)1 << 63);
@@ -114,12 +98,9 @@ void interrupt_handler(struct trapframe *tf) {
         // 重新设置下一次时钟事件，否则只会收到一次时钟中断
         clock_set_next_event();
         ticks++;
-        // 时间片用完，请求一次调度，实现用户进程的轮转与抢占
-        if (current != NULL && current->state == PROC_RUNNABLE) {
-            current->need_resched = 1;
-        }
-        if (ticks % TICK_NUM == 0) {
-            print_ticks();
+        // Lab6: 由调度类处理时间片，在返回用户态前统一检查 need_resched。
+        if (current != NULL) {
+            sched_class_proc_tick(current);
         }
         break;
     case IRQ_S_SOFT:
@@ -172,12 +153,6 @@ void exception_handler(struct trapframe *tf) {
         break;
     }
 }
-
-
-
-
-
-
 
 static inline void trap_dispatch(struct trapframe *tf)
 {

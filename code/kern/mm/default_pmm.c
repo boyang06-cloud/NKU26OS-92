@@ -3,7 +3,7 @@
 #include <string.h>
 #include <default_pmm.h>
 
-//lab2 请补充你在lab2中的代码
+// Lab2: first-fit 物理页分配与释放
 free_area_t free_area;
 
 #define free_list (free_area.free_list)
@@ -128,8 +128,6 @@ default_nr_free_pages(void) {
     return nr_free;
 }
 
-
-
 static void
 basic_check(void)
 {
@@ -182,7 +180,7 @@ basic_check(void)
     free_page(p2);
 }
 
-// below code is used to check the first fit allocation algorithm (your EXERCISE 1)
+// LAB2: below code is used to check the first fit allocation algorithm (your EXERCISE 1)
 // NOTICE: You SHOULD NOT CHANGE basic_check, default_check functions!
 static void
 default_check(void)
@@ -259,4 +257,3 @@ const struct pmm_manager default_pmm_manager = {
     .nr_free_pages = default_nr_free_pages,
     .check = default_check,
 };
-

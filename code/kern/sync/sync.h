@@ -1,4 +1,4 @@
- #ifndef __KERN_SYNC_SYNC_H__
+#ifndef __KERN_SYNC_SYNC_H__
 #define __KERN_SYNC_SYNC_H__
 
 #include <defs.h>
@@ -6,6 +6,7 @@
 #include <sched.h>
 #include <riscv.h>
 #include <assert.h>
+#include <atomic.h>
 
 static inline bool __intr_save(void)
 {

@@ -37,7 +37,6 @@
 static void check_vmm(void);
 static void check_vma_struct(void);
 static void check_cow(void);
-static void check_dirty_cow(void);
 
 volatile unsigned int pgfault_num = 0;
 
@@ -206,7 +205,7 @@ out:
     return ret;
 }
 
-//lab5 function3 2413124
+// Lab5: 复制虚拟内存区域和对应页映射
 // dup_mmap - 按 VMA 粒度复制父进程的用户地址空间
 int dup_mmap(struct mm_struct *to, struct mm_struct *from)
 {
@@ -232,8 +231,6 @@ int dup_mmap(struct mm_struct *to, struct mm_struct *from)
     }
     return 0;
 }
-
-
 
 void exit_mmap(struct mm_struct *mm)
 {
@@ -287,7 +284,6 @@ check_vmm(void)
 
     check_vma_struct();
     check_cow();
-    check_dirty_cow();
     // check_pgfault();
 
     cprintf("check_vmm() succeeded.\n");
@@ -561,77 +557,4 @@ check_cow(void)
     free_test_mm(mm1);
     assert(nr_free_pages() == nr_free_store);
     cprintf("check_cow() succeeded!\n");
-}
-
-// 模拟 CVE-2016-5195 (Dirty COW) 竞态漏洞及加锁+写权限不降级的修复方案
-static void
-check_dirty_cow(void)
-{
-    size_t nr_free_store = nr_free_pages();
-    uintptr_t ro_va = 0x200000;
-
-    // 模拟只读文件页缓存，page_cache 持有一份引用
-    struct Page *backing_page = alloc_page();
-    assert(backing_page != NULL);
-    page_ref_inc(backing_page);
-    strcpy(page2kva(backing_page), "ROOT:ORIGINAL");
-
-    struct mm_struct *mm = alloc_test_mm();
-    assert(mm_map(mm, ro_va, PGSIZE, VM_READ, NULL) == 0);
-    assert(page_insert(mm->pgdir, backing_page, ro_va, PTE_U | PTE_R) == 0);
-    assert(page_ref(backing_page) == 2);
-
-    // 1. 复现漏洞：强制 COW 生成私有副本后，若在释放锁并丢弃 write 校验的窗口内
-    //    并发发生 madvise(MADV_DONTNEED) 将映射回退为只读 backing_page，重试将直接写穿只读底层页。
-    bool vuln_follow_write = 1;
-    pte_t *ptep = get_pte(mm->pgdir, ro_va, 0);
-    assert(ptep != NULL && !(*ptep & PTE_W));
-
-    struct Page *priv_page = alloc_page();
-    assert(priv_page != NULL);
-    memcpy(page2kva(priv_page), page2kva(backing_page), PGSIZE);
-    assert(page_insert(mm->pgdir, priv_page, ro_va, PTE_U | PTE_R | PTE_COW) == 0);
-    vuln_follow_write = 0; // Dirty COW 关键缺陷：完成一次 COW 后清除了 FOLL_WRITE
-
-    // 竞态窗口：另一线程执行 madvise(MADV_DONTNEED)，丢弃私有副本并重新映射回只读 backing_page
-    assert(page_insert(mm->pgdir, backing_page, ro_va, PTE_U | PTE_R) == 0);
-
-    // 漏洞路径重试：不再校验 PTE_W / VM_WRITE，直接拿到 backing_page 并写入
-    ptep = get_pte(mm->pgdir, ro_va, 0);
-    assert(ptep != NULL && (*ptep & PTE_V));
-    if (!vuln_follow_write || (*ptep & PTE_W))
-    {
-        struct Page *target = pte2page(*ptep);
-        strcpy(page2kva(target), "HACKED_BY_COW");
-    }
-    assert(strcmp(page2kva(backing_page), "HACKED_BY_COW") == 0);
-
-    // 2. 验证修复：恢复只读底层页内容，保持 mm_lock 且在重试中严格校验写权限与私有所有权
-    strcpy(page2kva(backing_page), "ROOT:ORIGINAL");
-
-    lock_mm(mm);
-    struct vma_struct *vma = find_vma(mm, ro_va);
-    ptep = get_pte(mm->pgdir, ro_va, 0);
-    bool fixed_can_write = (vma != NULL && (vma->vm_flags & VM_WRITE) &&
-                            ptep != NULL && (*ptep & PTE_W) &&
-                            page_ref(pte2page(*ptep)) == 1);
-    if (!fixed_can_write && ptep != NULL && (*ptep & PTE_V))
-    {
-        // 即使曾执行过一次强制 COW，重试路径仍保持 write 语义；
-        // 且若映射被 madvise 回退为共享只读页 (ref > 1 且无 VM_WRITE / PTE_W)，拒绝写入底层页。
-        struct Page *cur = pte2page(*ptep);
-        if ((vma->vm_flags & VM_WRITE) && (*ptep & PTE_W) && page_ref(cur) == 1)
-        {
-            strcpy(page2kva(cur), "SHOULD_NOT_HAPPEN");
-        }
-    }
-    unlock_mm(mm);
-
-    assert(strcmp(page2kva(backing_page), "ROOT:ORIGINAL") == 0);
-
-    free_test_mm(mm);
-    assert(page_ref_dec(backing_page) == 0);
-    free_page(backing_page);
-    assert(nr_free_pages() == nr_free_store);
-    cprintf("check_dirty_cow() succeeded!\n");
 }

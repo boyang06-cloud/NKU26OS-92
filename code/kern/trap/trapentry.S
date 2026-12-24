@@ -67,8 +67,6 @@ _save_context:
 
     .macro RESTORE_ALL
 
-    #lab3 function1 2411210
-
     # SPP determines whether sscratch must hold the kernel stack top.
     LOAD t0, 32*REGBYTES(sp)
     andi t0, t0, SSTATUS_SPP
@@ -118,16 +116,13 @@ _save_context:
 
     # SAVE_ALL 在第 2 槽保存的是 Trap 发生前的 sp
     LOAD x2, 2*REGBYTES(sp)
-
-
-
     .endm
 
     .globl __alltraps
 __alltraps:
     SAVE_ALL
 
-    #lab3:填写你在lab3中实现的代码
+    # Lab3: pass the saved trapframe to the C handler
     mv a0, sp
     jal trap
     # sp should be the same as before "jal trap"
