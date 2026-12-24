@@ -15,7 +15,7 @@
 | 成员 | 负责的练习/模块 |
 |------|----------------|
 | 2411210-王禹博 | 模块一：调度器框架准备、代码更新与理解 |
-| 2413124-梁昊 | [练习或模块名称] |
+| 2413124-梁昊 | 模块二：Round Robin 调度算法；RR 测试与验证 |
 | 2410550-杨博 | [练习或模块名称] |
 
 **2411210-王禹博** 负责模块一的功能说明、提示词、迭代与验证记录，以及调度框架分析和进程调度流程图。
@@ -906,6 +906,153 @@ sched_class->init(rq);
 
 ---
 
+### 功能模块二：Round Robin 调度算法
+
+**负责人：** 2413124-梁昊
+
+#### 模块功能描述
+
+**需要实现的函数：**
+
+```c
+static void RR_init(struct run_queue *rq);                              // kern/schedule/default_sched.c
+static void RR_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void RR_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *RR_pick_next(struct run_queue *rq);
+static void RR_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+```
+
+另外需要定义 `struct sched_class default_sched_class`，把这五个函数接入统一的调度框架。
+
+**功能说明：**
+
+Round Robin 为每个可运行进程分配时间片，并按运行队列顺序依次选择执行。它通过 `sched_class` 的五个函数指针向 `sched.c` 提供调度策略，不修改通用调度流程：
+
+- `RR_init`：初始化 `run_list`、`proc_num`、`max_time_slice`。
+- `RR_enqueue`：把进程挂到队尾；时间片无效时恢复为 `max_time_slice`；记录 `proc->rq` 并增加 `proc_num`。
+- `RR_dequeue`：从队列摘下 `run_link`，清 `proc->rq`，减少 `proc_num`。
+- `RR_pick_next`：返回队首进程，队列为空返回 NULL。
+- `RR_proc_tick`：消耗当前进程的时间片，耗尽时置 `need_resched`，在 trap 返回前触发 `schedule()`。
+
+#### 最终提示词
+
+````markdown
+[PROMPT]
+
+**任务**：修改 `kern/schedule/default_sched.c` 中标有 `//lab6 function2` 的位置，实现完整的 Round Robin 调度模块，并定义 `default_sched_class`。
+
+**操作要求**：只在标记处补全代码，保留已有框架 `sched.c`/`sched.h`，不修改其他模块和测试；不要修改通用的 `schedule()` 流程或直接操作调度类内部状态。
+
+**输出要求**：以 `struct sched_class`、`struct run_queue`、`struct proc_struct` 的真实定义为准，完成后说明关键链表操作和边界处理。
+
+[RELY]
+
+struct sched_class { name, init, enqueue, dequeue, pick_next, proc_tick };
+struct run_queue { run_list, proc_num, max_time_slice, lab6_run_pool };
+struct proc_struct 中的 rq、run_link、time_slice、need_resched；
+MAX_TIME_SLICE；
+list_init、list_add_before、list_del_init、list_next、list_empty、le2proc、assert。
+
+[GUARANTEE]
+
+```c
+static void RR_init(struct run_queue *rq);
+static void RR_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void RR_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *RR_pick_next(struct run_queue *rq);
+static void RR_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class default_sched_class;
+```
+
+[SPECIFICATION]
+
+## RR_init
+
+**Pre-Condition**：rq 指向待初始化的运行队列。
+
+**Post-Condition**：run_list 为空链表，proc_num=0，max_time_slice=MAX_TIME_SLICE。
+
+## RR_enqueue
+
+**Pre-Condition**：proc 处于可运行态，proc->run_link 尚未挂入队列。
+
+**Post-Condition**：proc 插到队尾；time_slice 为 0 或超过上限时重置为 max_time_slice；proc->rq=rq；proc_num 加一。
+
+## RR_dequeue
+
+**Pre-Condition**：proc 在该运行队列中。
+
+**Post-Condition**：从队列摘下 run_link（并恢复为空节点），proc->rq=NULL，proc_num 减一。
+
+## RR_pick_next
+
+**Post-Condition**：队列非空返回队首进程；为空返回 NULL。不修改队列。
+
+## RR_proc_tick
+
+**Pre-Condition**：时钟中断到来，proc 是当前运行进程。
+
+**Post-Condition**：time_slice 大于 0 时减一；减到 0 时设置 need_resched=1。
+
+**Requirements**：队列修改过程中 run_link、proc->rq、proc_num 必须保持一致；不得在 tick 中直接调用 schedule()。
+````
+
+#### 实现迭代过程
+
+##### 第一次迭代
+
+**遇到的问题：**
+
+- 初版 `RR_init` 只初始化了 `run_list` 和 `proc_num`，没有设置 `max_time_slice`。注入测试先用 `memset` 清零 `run_queue` 再调用 `init`，断言 `max_time_slice == MAX_TIME_SLICE` 失败。
+- `RR_enqueue` 用 `list_add` 把节点插到哨兵之后，虽然也能工作，但语义上应明确插入队尾，后续轮转顺序不好理解。
+
+**问题解决策略：**
+
+- 在 `RR_init` 中显式设置 `rq->max_time_slice = MAX_TIME_SLICE`。
+- 在提示词的规格中写明“插到队尾”，实现统一使用 `list_add_before(&rq->run_list, &proc->run_link)`。
+
+##### 第二次迭代
+
+**遇到的问题：**
+
+- `RR_proc_tick` 直接对 `time_slice` 减一，当时间片已经为 0 时会变成负数，并且没有设置 `need_resched`。
+- `RR_dequeue` 只调 `list_del_init`，没有清除 `proc->rq`，导致 `schedule()` 中的 `next->rq == NULL` 断言失败。
+
+**问题解决策略：**
+
+- 在规格中补充：时间片大于 0 才递减，减到 0 时置 `need_resched=1`。
+- 在 `RR_dequeue` 中清除 `proc->rq`，使进程处于“未在运行队列”的确定状态。
+
+**最终结果：**
+
+- 编译通过，`sched class: RR_scheduler` 正常打印。
+- 注入测试输出 `[Test RR Scheduler] PASS`。
+- `priority` 用户程序在 RR 下所有子进程依次运行并退出，输出 `all user-mode processes have quit.` 和 `init check memory pass.`。
+
+#### 报告要求回答
+
+**1. 与 lab5 相比，哪个函数发生了变化，为什么？**
+
+以 `interrupt_handler` 的时钟中断分支和 `schedule()` 为例。lab5 的 `schedule()` 直接遍历 `proc_list` 选下一个可运行线程；lab6 改为调用当前 `sched_class` 的 `enqueue/pick_next/dequeue`，通过 `sched_class == NULL` 的兜底兼容旧路径。这样调度算法（RR/Stride）与通用调度流程解耦，新增算法只需实现五个函数指针并在 `sched_init` 中切换调度类，不必改 `schedule()` 本身。不修改则无法使用运行队列和时间片，RR 的轮转语义与 Stride 的优先级分配都无法实现。
+
+**2. RR 模块如何实现各项接口和边界处理？**
+
+入队使用 `list_add_before` 把节点插到哨兵前（即队尾），同时断言 `run_link` 为空、时间片无效时恢复为最大值、维护 `rq` 与 `proc_num`；出队断言进程确实在本队列中，用 `list_del_init` 恢复空节点并清 `rq`；`pick_next` 只在队列非空时返回队首；`proc_tick` 只在时间片大于 0 时递减，归零后置 `need_resched`。空队列返回 NULL、重复入队由断言拦截。
+
+**3. make grade 与 QEMU 现象**
+
+注入测试中 `[Test RR Scheduler] PASS`；QEMU 中 `sched class: RR_scheduler` 打印后，`priority` 程序创建多个不同优先级的子进程，RR 不做优先级区分，子进程按时间片轮流执行并依次退出，最终输出 `all user-mode processes have quit.`、`init check memory pass.`。由于 Stride 模块（模块三）尚未合并，完整 `make grade` 的 Stride 项暂时无法通过。
+
+**4. RR 的优缺点与时间片大小**
+
+优点是实现简单、每个进程机会均等、不会饥饿，适合交互式和批处理混合的通用场景。缺点是不区分优先级，紧急或高优先级进程得不到更多 CPU。时间片太小时上下文切换开销占比上升、吞吐下降；时间片太大时交互响应变差、退化成短作业先做完近似 FIFO。本实验 `MAX_TIME_SLICE=5`，每个 tick 扣减一次，需要多个时钟节拍才触发重调度。
+
+**5. 拓展思考**
+
+若支持优先级 RR，提示词需增加：在 `proc_struct` 中保存优先级，`enqueue` 按优先级插到相应位置或使用多级队列，`pick_next` 优先选高优先级队列，时间片可按优先级加权，并补充“低优先级饥饿”的边界说明。若要支持多核，提示词需增加：每核独立的 `run_queue` 与锁、CPU 亲和性、负载均衡接口、核间唤醒（IPI）以及并发修改队列的原子性要求；当前实现只有一个全局 `__rq`，不支持多核。
+
+---
+
 ## 五、测试与验证
 
 <!-- 根据该实验的具体情况，提供完整的测试运行截图，应包含：
@@ -915,7 +1062,15 @@ sched_class->init(rq);
 
 **测试截图：**
 
-![测试结果截图](./images/test_result.png)
+模块二 Round Robin 注入测试（`[Test RR Scheduler] PASS`）与默认用户程序运行结果：
+
+![RR 注入测试](./images/lab6_rr_unit.png)
+
+`priority` 程序在 RR 调度器下的运行输出：
+
+![RR priority 运行](./images/lab6_rr_test.png)
+
+说明：模块二只实现 RR，注入脚本会同时调用 Stride 调度器测试；本地验证时在临时副本中为空缺的 Stride 模块提供了占位符号并跳过 Stride 断言，确认 RR 的初始化、入队、选取、时钟节拍和出队全部通过。完整 `make grade` 需等模块三（Stride）合并后运行。
 
 ---
 

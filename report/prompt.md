@@ -216,3 +216,66 @@ Requirements：
 - 不保留前序实验中达到固定时钟次数后终止内核运行的测试逻辑。
 - 不破坏已有的系统调用、异常处理及上下文恢复机制。
 ```
+
+# 模块二
+
+````
+[PROMPT]
+
+**任务**：修改 `kern/schedule/default_sched.c` 中标有 `//lab6 function2` 的位置，实现完整的 Round Robin 调度模块，并定义 `default_sched_class`。
+
+**操作要求**：只在标记处补全代码，保留已有框架 `sched.c`/`sched.h`，不修改其他模块和测试；不要修改通用的 `schedule()` 流程或直接操作调度类内部状态。
+
+**输出要求**：以 `struct sched_class`、`struct run_queue`、`struct proc_struct` 的真实定义为准，完成后说明关键链表操作和边界处理。
+
+[RELY]
+
+struct sched_class { name, init, enqueue, dequeue, pick_next, proc_tick };
+struct run_queue { run_list, proc_num, max_time_slice, lab6_run_pool };
+struct proc_struct 中的 rq、run_link、time_slice、need_resched；
+MAX_TIME_SLICE；
+list_init、list_add_before、list_del_init、list_next、list_empty、le2proc、assert。
+
+[GUARANTEE]
+
+```c
+static void RR_init(struct run_queue *rq);
+static void RR_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void RR_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *RR_pick_next(struct run_queue *rq);
+static void RR_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class default_sched_class;
+```
+
+[SPECIFICATION]
+
+## RR_init
+
+**Pre-Condition**：rq 指向待初始化的运行队列。
+
+**Post-Condition**：run_list 为空链表，proc_num=0，max_time_slice=MAX_TIME_SLICE。
+
+## RR_enqueue
+
+**Pre-Condition**：proc 处于可运行态，proc->run_link 尚未挂入队列。
+
+**Post-Condition**：proc 插到队尾；time_slice 为 0 或超过上限时重置为 max_time_slice；proc->rq=rq；proc_num 加一。
+
+## RR_dequeue
+
+**Pre-Condition**：proc 在该运行队列中。
+
+**Post-Condition**：从队列摘下 run_link（并恢复为空节点），proc->rq=NULL，proc_num 减一。
+
+## RR_pick_next
+
+**Post-Condition**：队列非空返回队首进程；为空返回 NULL。不修改队列。
+
+## RR_proc_tick
+
+**Pre-Condition**：时钟中断到来，proc 是当前运行进程。
+
+**Post-Condition**：time_slice 大于 0 时减一；减到 0 时设置 need_resched=1。
+
+**Requirements**：队列修改过程中 run_link、proc->rq、proc_num 必须保持一致；不得在 tick 中直接调用 schedule()。
+````
