@@ -22,7 +22,7 @@ RR_enqueue(struct run_queue *rq, struct proc_struct *proc)
     assert(list_empty(&(proc->run_link)));
     // 插入到队尾：run_list 是哨兵，add_before 哨兵即加在链表末尾
     list_add_before(&(rq->run_list), &(proc->run_link));
-    if (proc->time_slice == 0 || proc->time_slice > rq->max_time_slice)
+    if (proc->time_slice <= 0 || proc->time_slice > rq->max_time_slice)
     {
         proc->time_slice = rq->max_time_slice;
     }
@@ -33,7 +33,7 @@ RR_enqueue(struct run_queue *rq, struct proc_struct *proc)
 static void
 RR_dequeue(struct run_queue *rq, struct proc_struct *proc)
 {
-    assert(!list_empty(&(proc->run_link)) && proc->rq == rq);
+    assert(!list_empty(&(proc->run_link)) && proc->rq == rq && rq->proc_num > 0);
     list_del_init(&(proc->run_link));
     proc->rq = NULL;
     rq->proc_num--;
@@ -57,7 +57,7 @@ RR_proc_tick(struct run_queue *rq, struct proc_struct *proc)
     {
         proc->time_slice--;
     }
-    if (proc->time_slice == 0)
+    if (proc->time_slice <= 0)
     {
         proc->need_resched = 1;
     }

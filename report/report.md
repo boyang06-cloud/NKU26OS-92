@@ -16,7 +16,7 @@
 |------|----------------|
 | 2411210-王禹博 | 模块一：调度器框架准备、代码更新与理解 |
 | 2413124-梁昊 | 模块二：Round Robin 调度算法；RR 测试与验证 |
-| 2410550-杨博 | [练习或模块名称] |
+| 2410550-杨博 | 模块三：Stride Scheduling 调度算法；Challenge 1：FIFO 调度算法与多调度器定量对比；模块一/二核对与修复 |
 
 **2411210-王禹博** 负责模块一的功能说明、提示词、迭代与验证记录，以及调度框架分析和进程调度流程图。
 
@@ -1053,6 +1053,451 @@ struct sched_class default_sched_class;
 
 ---
 
+### 功能模块三：Stride Scheduling 调度算法
+
+**负责人：** 2410550-杨博
+
+#### 模块功能描述
+
+**需要实现/修改的函数：**
+
+```c
+// kern/schedule/default_sched_stride.c
+static int proc_stride_comp_f(void *a, void *b);
+static void stride_init(struct run_queue *rq);
+static void stride_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void stride_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *stride_pick_next(struct run_queue *rq);
+static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class stride_sched_class;
+
+// kern/schedule/sched.c
+void sched_init(void); // 默认切换为 &stride_sched_class
+```
+
+**功能说明：**
+
+Stride Scheduling（步长调度）是一种确定性的按比例份额调度算法。每个进程维护当前步幅值 `lab6_stride` 与优先级 `lab6_priority`（值越大获得的 CPU 时间越多）。调度器使用斜堆（`skew_heap_entry_t`）作为优先队列，每次选出当前 `lab6_stride` 最小的进程运行，并按 `pass = BIG_STRIDE / priority` 递增其 `lab6_stride`，从而使各进程长期获得的 CPU 时间片数严格与优先级成正比。
+
+- `proc_stride_comp_f`：通过 32 位有符号差值比较两个进程的 `lab6_stride`，在无符号整数回绕时仍保持正确偏序，并严格返回 `1` / `0` / `-1` 以匹配 `skew_heap_merge` 的 `comp(a, b) == -1` 契约。
+- `stride_init`：初始化运行队列的 `run_list`、`lab6_run_pool`、`proc_num` 与 `max_time_slice`。
+- `stride_enqueue` / `stride_dequeue`：通过斜堆插入与删除维护可运行进程集合，同步 `proc->rq`、`rq->proc_num` 和时间片，出队时重新初始化斜堆节点并清空 `proc->rq`。
+- `stride_pick_next`：取斜堆堆顶（最小 `stride`）进程，兜底处理 `priority == 0` 和整数除法 `step == 0` 的边界后更新其 `lab6_stride`。
+- `stride_proc_tick`：在每个时钟节拍递减 `time_slice`，归零后置 `need_resched = 1`，由 `trap()` 返回前统一触发 `schedule()`。
+- **模块一、二核对与修复**：核对确认模块一 `alloc_proc()`、`interrupt_handler()`、`init.c`、`syscall.c` 及模块二 `default_sched.c` 逻辑均已完整实现；同时修复了历史提交 `492e6eb` 在 `kern/mm/kmalloc.c:92` 将 `kva2page((void *)kva)` 回退为 `kva2page(kva)` 导致的 GCC 15.1.0 编译回归（`-Wint-conversion`），并对 `default_sched.c` 补充了 `time_slice <= 0` 与 `rq->proc_num > 0` 的防御性检查。
+
+#### 最终提示词
+
+以下是经过整理、用于实现模块三并切换默认调度类的完整四段式提示词（同步汇总于 [prompt.md](./prompt.md)）：
+
+````markdown
+[PROMPT]
+
+**任务**：
+1. 修改 `kern/schedule/default_sched_stride.c` 中标有 `//lab6 function3 YOUR CODE` 的位置（保留标记并将 `YOUR CODE` 替换为 `2410550`），实现完整的 Stride Scheduling 调度算法，并定义 `stride_sched_class`。
+2. 修改 `kern/schedule/sched.c` 的 `sched_init()`，将系统默认调度类切换为 `&stride_sched_class`。
+
+**操作要求**：
+1. 必须直接修改项目中的实际文件，而不是仅展示代码。
+2. 保留 `//lab6 function3` 注释并将 `YOUR CODE` 替换为学号 `2410550`。
+3. 保留 `kern/schedule/sched.c` 中唯一的 `#include <default_sched.h>` 锚点与 `sched_init()` 函数边界结构，不修改 `Makefile` 和测试注入脚本。
+4. 不修改通用调度框架 `schedule()`、`wakeup_proc()` 的核心流程，不改动前序模块已完成的 `alloc_proc()`、`interrupt_handler()` 与 RR 调度器。
+5. 除 `stride_sched_class` 外，所有内部函数均设为 `static`。
+
+**输出要求**：
+直接进行文件操作，严格依据下面 `[RELY]`、`[GUARANTEE]` 和 `[SPECIFICATION]` 中给出的真实接口与数据结构完成修改，并确保通过 `make grade` 全部测试以及 `priority` 用户程序验证。
+
+[RELY]
+
+// 宏定义（kern/schedule/sched.h）
+#define MAX_TIME_SLICE 5
+
+// 调度类接口（kern/schedule/sched.h）
+struct sched_class
+{
+    const char *name;
+    void (*init)(struct run_queue *rq);
+    void (*enqueue)(struct run_queue *rq, struct proc_struct *proc);
+    void (*dequeue)(struct run_queue *rq, struct proc_struct *proc);
+    struct proc_struct *(*pick_next)(struct run_queue *rq);
+    void (*proc_tick)(struct run_queue *rq, struct proc_struct *proc);
+};
+
+// 运行队列（kern/schedule/sched.h）
+struct run_queue
+{
+    list_entry_t run_list;
+    unsigned int proc_num;
+    int max_time_slice;
+    skew_heap_entry_t *lab6_run_pool;
+};
+
+// 外部调度类声明（kern/schedule/default_sched.h）
+extern struct sched_class default_sched_class;
+extern struct sched_class stride_sched_class;
+
+// 进程控制块相关字段（kern/process/proc.h）
+struct proc_struct {
+    volatile bool need_resched;
+    struct run_queue *rq;
+    list_entry_t run_link;
+    int time_slice;
+    skew_heap_entry_t lab6_run_pool;
+    uint32_t lab6_stride;
+    uint32_t lab6_priority;
+};
+
+// 斜堆接口（libs/skew_heap.h）
+// 注意：skew_heap_merge 内部严格判断 comp(a, b) == -1（而非 < 0）
+static inline void skew_heap_init(skew_heap_entry_t *a);
+static inline skew_heap_entry_t *skew_heap_insert(
+    skew_heap_entry_t *a, skew_heap_entry_t *b, compare_f comp);
+static inline skew_heap_entry_t *skew_heap_remove(
+    skew_heap_entry_t *a, skew_heap_entry_t *b, compare_f comp);
+
+// 其他可用宏/函数
+#define le2proc(le, member) to_struct((le), struct proc_struct, member)
+list_init(), list_add_before(), list_del_init(), list_next(), list_empty(), assert()
+
+// 注入测试约束（tools/test_lab6.c）
+// 1. 要求 stride_sched_class.name 精确为 "stride_scheduler"
+// 2. 测试前会对 struct run_queue 执行 memset 清零，再调用 stride_init(&test_rq)
+
+[GUARANTEE]
+
+必须实现或修改的接口：
+
+```c
+// kern/schedule/default_sched_stride.c
+static int proc_stride_comp_f(void *a, void *b);
+static void stride_init(struct run_queue *rq);
+static void stride_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void stride_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *stride_pick_next(struct run_queue *rq);
+static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class stride_sched_class;
+
+// kern/schedule/sched.c
+void sched_init(void); // 默认绑定 stride_sched_class
+```
+
+你可以根据需要添加：
+- 内部宏定义：`USE_SKEW_HEAP`（设为 `1`）、`BIG_STRIDE`（设为 `0x7FFFFFFF`）
+- `USE_SKEW_HEAP == 0` 时的链表退化分支实现
+
+[SPECIFICATION]
+
+## proc_stride_comp_f
+
+**Pre-Condition**:
+- `a`、`b` 分别指向两个有效的 `struct proc_struct` 的 `lab6_run_pool` 成员。
+- 任意两个可运行进程的 `lab6_stride` 无符号差值不超过 `BIG_STRIDE`（`0x7FFFFFFF`）。
+
+**Post-Condition**:
+- 按 32 位有符号差值 `(int32_t)(p->lab6_stride - q->lab6_stride)` 比较两者先后顺序，正确处理无符号 32 位整数回绕溢出。
+
+  **Case 1（`p` 的 stride 大于 `q`）**:
+  - 有符号差值大于 `0` 时返回精确值 `1`。
+
+  **Case 2（两者 stride 相等）**:
+  - 有符号差值等于 `0` 时返回精确值 `0`。
+
+  **Case 3（`p` 的 stride 小于 `q`）**:
+  - 有符号差值小于 `0` 时返回精确值 `-1`。
+
+**Requirements**:
+- 必须严格返回 `1`、`0`、`-1`，不能直接返回差值 `c`，以适配 `skew_heap_merge` 对 `comp(a, b) == -1` 的判断。
+
+## stride_init
+
+**Pre-Condition**:
+- `rq` 指向待初始化的 `struct run_queue`（可能此前被清零）。
+
+**Post-Condition**:
+- `rq->run_list` 初始化为空双向循环链表。
+- `rq->lab6_run_pool` 置为 `NULL`。
+- `rq->proc_num` 置为 `0`。
+- `rq->max_time_slice` 显式设为 `MAX_TIME_SLICE`。
+
+## stride_enqueue
+
+**Pre-Condition**:
+- `proc` 处于可运行状态且当前不属于任何运行队列（`proc->rq == NULL`）。
+
+**Post-Condition**:
+- `proc` 被插入运行队列（斜堆模式下插入 `rq->lab6_run_pool`；链表模式下追加到 `rq->run_list` 队尾）。
+- 若 `proc->time_slice <= 0 || proc->time_slice > rq->max_time_slice`，将 `proc->time_slice` 重置为 `rq->max_time_slice`。
+- `proc->rq` 设为 `rq`，`rq->proc_num` 加 `1`。
+
+## stride_dequeue
+
+**Pre-Condition**:
+- `proc` 当前在 `rq` 中（`proc->rq == rq && rq->proc_num > 0`）。
+
+**Post-Condition**:
+- `proc` 从运行队列中移除（斜堆模式下从 `rq->lab6_run_pool` 删除并重新执行 `skew_heap_init(&(proc->lab6_run_pool))`；链表模式下调用 `list_del_init`）。
+- `proc->rq` 置为 `NULL`（满足 `schedule()` 中的 `next->rq == NULL` 断言），`rq->proc_num` 减 `1`。
+
+## stride_pick_next
+
+**Pre-Condition**:
+- `rq` 指向已初始化的运行队列。
+
+**Post-Condition**:
+- 队列为空时返回 `NULL`，不修改队列状态。
+- 队列非空时返回当前 `lab6_stride` 最小的可运行进程，并按优先级更新其 `lab6_stride`；不直接从队列中删除该进程（由框架层随后调用 `dequeue`）。
+
+  **Case 1（队列为空）**:
+  - `rq->lab6_run_pool == NULL`（或链表为空）时返回 `NULL`。
+
+  **Case 2（队列非空且 `p->lab6_priority == 0`）**:
+  - 为避免除零，步长取 `BIG_STRIDE`，执行 `p->lab6_stride += BIG_STRIDE`，返回 `p`。
+
+  **Case 3（队列非空且 `p->lab6_priority > 0`）**:
+  - 步长取 `BIG_STRIDE / p->lab6_priority`；若整数除法结果为 `0`（优先级大于 `BIG_STRIDE`），兜底为 `1`，再执行 `p->lab6_stride += step`，返回 `p`。
+
+## stride_proc_tick
+
+**Pre-Condition**:
+- 时钟中断到来，`proc` 为当前正在运行的非空闲进程。
+
+**Post-Condition**:
+- 若 `proc->time_slice > 0`，将其减 `1`。
+- 递减后若 `proc->time_slice <= 0`，将 `proc->need_resched` 置为 `1`。
+
+**Requirements**:
+- 不得在 `stride_proc_tick` 中直接调用 `schedule()`。
+- `stride_sched_class.name` 必须为 `"stride_scheduler"`。
+- `sched_init()` 默认绑定 `&stride_sched_class`。
+````
+
+#### 实现迭代过程
+
+本模块的实现经历了 1 次代码生成与联调排错过程如下：
+
+---
+
+##### 第一次迭代
+
+**遇到的问题：**
+- 首次执行 `make grade` 时并非 Stride 实现出错，而是在编译前序模块 `kern/mm/kmalloc.c:92` 时触发 `riscv64-unknown-elf-gcc` 15.1.0 的硬错误：`-Wint-conversion`（`passing argument 1 of 'kva2page' makes pointer from integer without a cast`）。经 `git log` 定位，提交 `492e6eb` 同步前序代码时将 `free_pages(kva2page((void *)kva), 1 << order);` 回退为 `kva2page(kva)`。
+- 核对模块二 `default_sched.c` 时发现 `RR_enqueue`/`RR_proc_tick` 对有符号 `time_slice` 仅判断了 `== 0`，`RR_dequeue` 未断言 `rq->proc_num > 0`。
+
+**问题解决策略：**
+- 恢复 `kern/mm/kmalloc.c:92` 的 `(void *)kva` 强制类型转换，并确认全工程再无其他编译错误。
+- 在 `default_sched.c` 中补充 `time_slice <= 0` 与 `rq->proc_num > 0` 防御检查。
+- 严格遵循预先在提示词中锁定的 `skew_heap_merge` 返回值契约（`comp == -1`）、`stride_init` 显式赋值 `max_time_slice` 以及 `stride_dequeue` 清零 `proc->rq = NULL` 等关键约束。
+
+**最终结果：**
+- ✅ 编译通过，零新增警告
+- ✅ `make grade` 首次运行即通过（`Total Score: 60/60`）
+- ✅ `priority` 用户程序在 QEMU 中正确按 Stride 权重调度并正常回收退出
+
+**关键改进点总结：**
+1. 在 `[RELY]` 中提前指出 `skew_heap_merge` 精确检查 `comp(a, b) == -1`，避免了直接返回 `c` 导致斜堆退化或排序错误。
+2. 在 `[RELY]` 中注明注入测试对 `test_rq` 清零后再调用 `stride_init`，确保 `max_time_slice` 被显式初始化。
+3. 在 `[SPECIFICATION]` 中覆盖了 `priority == 0` 除零保护与 `BIG_STRIDE / priority == 0` 兜底为 `1`。
+
+#### 报告要求回答
+
+**1. 提示词如何描述 Stride 调度规则、运行队列数据结构、stride 溢出处理和调度框架接口？AI 生成结果是否满足要求？**
+
+| 关键维度 | 提示词中的描述 | AI 生成结果与核对 |
+| :--- | :--- | :--- |
+| **Stride 调度规则** | 在 `stride_pick_next` 规格中明确按 `BIG_STRIDE / lab6_priority` 递增步长，并分别用 Case 2/3 约定 `priority == 0` 与步长为 `0` 的边界处理。 | 已满足：`stride_pick_next` 对 `priority == 0` 取 `BIG_STRIDE`，对除法结果为 `0` 兜底为 `1`，再执行 `p->lab6_stride += step`。 |
+| **运行队列数据结构** | 在 `[RELY]` 中给出 `struct run_queue` 与 `skew_heap_*` 真实签名，指出 `comp(a, b) == -1` 的精确匹配要求，并用 `USE_SKEW_HEAP` 支持斜堆/链表双分支。 | 已满足：默认启用斜堆 `USE_SKEW_HEAP = 1`，入队/出队维护 `lab6_run_pool`、`rq` 与 `proc_num`，出队后重新 `skew_heap_init`；同时保留链表退化分支。 |
+| **stride 溢出处理** | 在 `proc_stride_comp_f` 规格中定义 `BIG_STRIDE = 0x7FFFFFFF` 并要求按 `(int32_t)(p->lab6_stride - q->lab6_stride)` 比较，严格返回 `1`/`0`/`-1`。 | 已满足：在任意两进程 stride 差值不超过 `BIG_STRIDE`（即 $2^{31}-1$）时，32 位无符号减法后强转为 `int32_t` 的符号仍准确反映大小关系，完美消除无符号回绕。 |
+| **调度框架接口** | 在 `[GUARANTEE]` 中列出 6 个 `static` 函数、`stride_sched_class`（名称 `"stride_scheduler"`）以及 `sched_init()` 绑定，且禁止破坏 `default_sched.h` 锚点与 `Makefile`。 | 已满足：`make grade` 注入测试 `[Test RR Scheduler] PASS` 与 `[Test Stride Scheduler] PASS` 均通过，总分 `60/60`。 |
+
+**2. 简要证明：经过足够多时间片后，每个进程分配到的时间片数目与优先级成正比**
+
+设系统中共有 $m$ 个持续可运行的进程，优先级分别为 $p_1, p_2, \dots, p_m > 0$，对应的步长为 $s_i = \frac{B}{p_i}$（其中 $B = \text{BIG\_STRIDE}$），忽略整数截断误差。
+
+1. **Stride 差值有界性**：每次调度总是选择当前 stride 最小的进程 $k$ 执行一个时间片，并将其 stride 增加 $s_k \le B$。因此在任意时刻，任意两个进程 $i, j$ 的 stride 差值满足（否则在 $i$ 超过 $j$ 超过 $B$ 之前，较小的 $j$ 必然会被优先选中）：
+   $$|S_i - S_j| \le \max_{k} s_k \le B$$
+2. **与运行次数的关系**：设经过总计 $T$ 个时间片后，进程 $i$ 被调度了 $n_i$ 次，忽略初始偏置，有 $S_i = n_i s_i = n_i \cdot \frac{B}{p_i}$。代入有界不等式得：
+   $$\left|\frac{n_i B}{p_i} - \frac{n_j B}{p_j}\right| \le B \implies \left|\frac{n_i}{p_i} - \frac{n_j}{p_j}\right| \le 1$$
+3. **渐近比例关系**：由此可知任意两进程获得的时间片数与优先级之比仅相差不超过 1 个归一化单位：
+   $$\left|\frac{n_i}{n_j} - \frac{p_i}{p_j}\right| \le \frac{p_i}{n_j}$$
+   当总时间片数 $T \to \infty$（各进程 $n_j \to \infty$）时，误差项 $\frac{p_i}{n_j} \to 0$，即：
+   $$\lim_{T \to \infty} \frac{n_i}{n_j} = \frac{p_i}{p_j}$$
+
+**结合本次 `priority` 实测数据的直观印证**：`user/priority.c` 在 `MAX_TIME = 2000ms`（约 40 个 50ms 时间片）下实测 5 个子进程（优先级 1~5）的 `acc` 为 `492000 : 724000 : 976000 : 1220000 : 1480000`，正好对应 `4, 6, 8, 10, 12` 个时间片：
+- 因 `fork()` 后的子进程在首个时间片内才调用 `lab6_setpriority(i+1)`，首轮 5 个子进程均以 `alloc_proc()` 赋予的默认优先级 `1` 计步，各占 1 个初始时间片（`+1, +1, +1, +1, +1`）。
+- 随后 2 个完整周期共 30 个时间片严格按 `1:2:3:4:5` 分配（`+2, +4, +6, +8, +10`）。
+- 在 `2010ms` 截止时恰好位于第 3 周期开头（各运行 1 片，`+1, +1, +1, +1, +1`），因此最终总数为 `4:6:8:10:12`，原始比值取整输出 `sched result: 1 1 2 2 3`；但相邻优先级增量均稳定在约 `244,000`（恰好 2 个时间片），扣除首尾各 1 个均等片后为 `248000 : 480000 : 732000 : 976000 : 1236000` ≈ **`1.00 : 1.94 : 2.95 : 3.94 : 4.98`**，清晰验证了 Stride 的按比例分配特性。
+
+---
+
+### Challenge 1：实现 FIFO 调度算法与多调度器定量对比
+
+**负责人：** 2410550-杨博
+
+#### 模块功能描述
+
+**涉及文件与主要接口：**
+
+```c
+// kern/schedule/default_sched.h
+extern struct sched_class fifo_sched_class;
+
+// kern/schedule/default_sched_fifo.c（新增）
+static void FIFO_init(struct run_queue *rq);
+static void FIFO_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void FIFO_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *FIFO_pick_next(struct run_queue *rq);
+static void FIFO_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class fifo_sched_class;
+
+// kern/schedule/sched.c
+void sched_init(void); // 通过 SCHED_RR / SCHED_FIFO 宏切换，默认 Stride
+
+// user/schedbench.c（新增）
+int main(void);
+```
+
+**功能说明：**
+
+1. **非抢占式 FIFO（FCFS）调度器**：复用 `run_queue.run_list` 双向链表实现先进先出。进程入队挂到队尾，`FIFO_pick_next` 取队首；与 RR 的关键区别在于 `FIFO_proc_tick` 为空操作，不递减时间片也不置 `need_resched`，当前进程一直独占 CPU 直到主动退出、阻塞或调用 `yield()`。
+2. **编译期算法切换**：在 `sched_init()` 中增加 `#if defined(SCHED_RR)` / `#elif defined(SCHED_FIFO)` 条件编译分支，默认绑定 `&stride_sched_class`。切换测试时执行 `make clean` 后传入对应 `DEFS` 即可，无需改动 `Makefile`。
+3. **定量对比基准 `user/schedbench.c`**：父进程以优先级 `10` 记录 `t0 = gettime_msec()` 并依次创建 5 个子进程，工作量为 `{2400000, 400000, 1200000, 400000, 800000}`（长任务最先到达以暴露 FIFO 的护航效应），优先级为 `{1, 5, 2, 4, 3}`（体现 Stride 的权重倾向）。各子进程测量首次运行时间 `resp` 与完成时间 `turn`，父进程汇总计算 `makespan`、`avg_resp`、`avg_turn`。
+
+#### 最终提示词
+
+完整四段式提示词已同步汇总于 [prompt.md](./prompt.md) 的 `# Challenge 1` 章节：
+
+````markdown
+[PROMPT]
+
+**任务**：完成 Lab 6 Challenge 1，在现有调度器框架下新增非抢占式 FIFO（FCFS）调度算法，提供编译期调度算法切换开关，并编写用户态基准程序定量对比 FIFO、RR、Stride 三种调度算法：
+1. 修改 `kern/schedule/default_sched.h`，导出 `fifo_sched_class` 声明。
+2. 新建 `kern/schedule/default_sched_fifo.c`，实现非抢占式 FIFO 调度器并定义 `fifo_sched_class`。
+3. 修改 `kern/schedule/sched.c` 的 `sched_init()`，支持通过编译宏 `SCHED_RR`、`SCHED_FIFO` 切换调度算法，未指定时默认使用 `stride_sched_class`。
+4. 新建 `user/schedbench.c`，设计混合长短任务与多优先级工作负载，统计并输出各子进程及全局的响应时间、周转时间与总完成时间（makespan）。
+
+**操作要求**：
+1. 必须直接修改或创建项目中的实际文件。
+2. 在新建文件与改动处标注 `//lab6 challenge1 2410550`。
+3. 不修改 `Makefile`（利用其自动扫描 `kern/schedule/*.c` 与 `user/*.c` 的机制），不破坏 `tools/inject.py` 注入规则，确保默认配置下 `make grade` 仍为 60/60。
+4. 保留 `default_sched.c` 和 `default_sched_stride.c` 的原有行为。
+
+**输出要求**：
+直接进行文件操作，按 `[RELY]`、`[GUARANTEE]`、`[SPECIFICATION]` 完成实现，并说明如何通过编译宏分别运行 FIFO、RR、Stride 进行定量对比。
+
+[RELY]
+
+// 调度框架定义（kern/schedule/sched.h）
+#define MAX_TIME_SLICE 5
+struct sched_class { name, init, enqueue, dequeue, pick_next, proc_tick };
+struct run_queue { run_list, proc_num, max_time_slice, lab6_run_pool };
+
+// 外部调度类声明（kern/schedule/default_sched.h）
+extern struct sched_class default_sched_class;
+extern struct sched_class stride_sched_class;
+
+// 进程控制块与链表接口
+struct proc_struct 中的 rq、run_link、time_slice；
+list_init(), list_add_before(), list_del_init(), list_next(), le2proc(), assert();
+
+// 用户态接口（user/libs/ulib.h, user/libs/stdio.h）
+int fork(void);
+int waitpid(int pid, int *store);
+void exit(int error_code);
+int getpid(void);
+unsigned int gettime_msec(void);
+void lab6_setpriority(uint32_t priority);
+int kill(int pid);
+int cprintf(const char *fmt, ...);
+
+[GUARANTEE]
+
+必须实现或修改的接口：
+
+```c
+// kern/schedule/default_sched.h
+extern struct sched_class fifo_sched_class;
+
+// kern/schedule/default_sched_fifo.c
+static void FIFO_init(struct run_queue *rq);
+static void FIFO_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void FIFO_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *FIFO_pick_next(struct run_queue *rq);
+static void FIFO_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class fifo_sched_class;
+
+// kern/schedule/sched.c
+void sched_init(void); // 支持 SCHED_RR / SCHED_FIFO，默认 Stride
+
+// user/schedbench.c
+int main(void);
+```
+
+[SPECIFICATION]
+
+## FIFO_init / FIFO_enqueue / FIFO_dequeue / FIFO_pick_next / FIFO_proc_tick
+
+**Pre-Condition**:
+- 运行队列与进程控制块遵循 `sched.h` 和 `proc.h` 的定义。
+
+**Post-Condition**:
+- `FIFO_init`：初始化 `run_list`、`proc_num = 0`、`max_time_slice = MAX_TIME_SLICE`、`lab6_run_pool = NULL`。
+- `FIFO_enqueue`：断言 `list_empty(&(proc->run_link)) && proc->rq == NULL`，用 `list_add_before` 插入 `run_list` 队尾，重置 `time_slice = rq->max_time_slice`，设置 `proc->rq = rq` 并将 `proc_num` 加 `1`。
+- `FIFO_dequeue`：断言 `!list_empty(&(proc->run_link)) && proc->rq == rq && rq->proc_num > 0`，调用 `list_del_init` 摘链，清零 `proc->rq = NULL` 并将 `proc_num` 减 `1`。
+- `FIFO_pick_next`：队列非空时返回队首进程，为空时返回 `NULL`，不修改队列。
+- `FIFO_proc_tick`：保持为空操作，不递减时间片、不置位 `need_resched`，实现非抢占式 FCFS（运行进程独占 CPU 直至退出、阻塞或主动 `yield()`）。
+- `fifo_sched_class.name` 设为 `"FIFO_scheduler"`。
+
+## sched_init 调度算法切换
+
+**Post-Condition**:
+- 定义 `SCHED_RR` 时绑定 `&default_sched_class`。
+- 定义 `SCHED_FIFO` 时绑定 `&fifo_sched_class`。
+- 未定义上述宏时默认绑定 `&stride_sched_class`。
+
+## user/schedbench.c 基准程序
+
+**Pre-Condition**:
+- 系统支持 `fork`、`waitpid`、`gettime_msec` 和 `lab6_setpriority`。
+
+**Post-Condition**:
+- 父进程设置高优先级（`10`）记录起始时间 `t0`，按顺序 `fork` 5 个子进程。
+- 子进程工作量设为长任务最先到达、短任务紧随其后（以暴露 FIFO 的护航效应），同时分配不同优先级（`{1, 5, 2, 4, 3}`）以体现 Stride 的按权调度效果。
+- 工作量规模应使总 makespan 处于 1.5~3 秒范围（远大于 10ms 时钟粒度），以便稳定区分不同策略的响应时间与周转时间差异。
+- 每个子进程记录首次执行时间 `first_run` 与完成时间 `finish`，打印 `resp = first_run - t0`、`turn = finish - t0`，并将两者编码为 `(int)((resp << 16) | (turn & 0xFFFF))` 通过 `exit()` 返回父进程。
+- 父进程回收全部子进程后输出汇总指标：`makespan`、`avg_resp`、`avg_turn`。
+````
+
+#### 实现迭代过程
+
+本模块经历了 2 次迭代：
+
+- **第一次迭代**：`default_sched_fifo.c` 一次编译通过，但初版 `schedbench.c` 的工作量设为 `{60000, 10000, 30000, 10000, 20000}`，在 QEMU 中总耗时仅 `makespan = 70 ms`（仅 7 个 10ms 时钟滴答），接近时钟分辨率下限，难以充分反映时间片轮转与步长权重的长期差异。
+- **第二次迭代**：将 `workloads` 等比放大 40 倍至 `{2400000, 400000, 1200000, 400000, 800000}`，总耗时提升至约 `2.1s`（约 40 余个时间片），三类调度算法在响应时间与周转时间上的特征差异清晰显现。
+
+#### 定量对比分析与适用范围
+
+在 QEMU 同一工作负载下（`child 0→4` 工作量 `{2400000, 400000, 1200000, 400000, 800000}`，优先级 `{1, 5, 2, 4, 3}`，切换前执行 `make clean`）测得如下数据：
+
+| 调度算法 | makespan (ms) | avg_resp (ms) | avg_turn (ms) | 各子进程 `(resp, turn)` ms（child 0→4） |
+| :--- | :---: | :---: | :---: | :--- |
+| **FIFO (FCFS)** | 2130 | 1118 | 1542 | `(10, 990)`, `(990, 1150)`, `(1150, 1640)`, `(1640, 1800)`, `(1800, 2130)` |
+| **RR** | 2120 | 100 | 1350 | `(0, 2120)`, `(50, 810)`, `(100, 1620)`, `(150, 860)`, `(200, 1340)` |
+| **Stride** | 2160 | 100 | 1196 | `(200, 2160)`, `(150, 660)`, `(100, 1410)`, `(50, 680)`, `(0, 1070)` |
+
+**定量结论与对比分析：**
+
+1. **FIFO 护航效应显著**：总完成时间（`makespan`）三者基本一致（约 2.12~2.16s），但 FIFO 下长任务 `child 0` 独占 CPU 运行至 `990ms`，导致后续短任务 `child 1/3` 分别等待 `990ms` 与 `1640ms` 才首次响应，平均响应时间高达 `1118ms`、平均周转时间 `1542ms`。
+2. **RR 显著改善响应性**：抢占式时间片轮转将平均响应时间从 `1118ms` 降至 `100ms`（**降低 91.1%**），所有进程在 `200ms` 内均获得首次执行，杜绝饥饿；因不区分优先级，平均周转时间为 `1350ms`（较 FIFO 降低 **12.5%**）。
+3. **Stride 兼顾响应性与加权周转**：在保持 `avg_resp = 100ms` 的同时，高优先级短任务 `child 1`（prio 5）与 `child 3`（prio 4）率先在 `660ms` / `680ms` 完成，使平均周转时间降至 `1196ms`（较 FIFO **降低 22.4%**，较 RR **降低 11.4%**）。`makespan` 略增 `40ms` 源于斜堆维护与更多次上下文切换的轻微开销。
+
+| 调度算法 | 优点 | 缺点 | 适用场景 |
+| :--- | :--- | :--- | :--- |
+| **FIFO** | 实现最简、上下文切换开销最低 | 存在严重护航效应、响应时间差、不支持优先级 | 纯批处理、任务时长相近且无交互要求的后台作业 |
+| **RR** | 公平、无饥饿、交互响应好 | 无法区分进程优先级，高优先级任务无额外带宽 | 通用分时操作系统、交互式桌面或均等权重的服务请求 |
+| **Stride** | 响应性好、可确定性地按权重精确分配 CPU | 优先队列（斜堆）维护与调参开销略高 | 需要服务质量（QoS）、多租户/容器按权重隔离 CPU 的场景 |
+
+---
+
 ## 五、测试与验证
 
 <!-- 根据该实验的具体情况，提供完整的测试运行截图，应包含：
@@ -1071,6 +1516,118 @@ struct sched_class default_sched_class;
 ![RR priority 运行](./images/lab6_rr_test.png)
 
 说明：模块二只实现 RR，注入脚本会同时调用 Stride 调度器测试；本地验证时在临时副本中为空缺的 Stride 模块提供了占位符号并跳过 Stride 断言，确认 RR 的初始化、入队、选取、时钟节拍和出队全部通过。完整 `make grade` 需等模块三（Stride）合并后运行。
+
+**模块三（Stride Scheduling）与完整 `make grade` 验证输出（2410550-杨博）：**
+
+```text
+lab6 injection complete
+priority:                (1.0s)
+  -check result:                               -RR Scheduler:                             OK
+  -Stride Scheduler:                         OK
+OK
+  -check output:                             OK
+Total Score: 60/60
+```
+
+**QEMU 运行 `priority`（默认 `stride_scheduler`）输出：**
+
+```text
+sched class: stride_scheduler
+++ setup timer interrupts
+kernel_execve: pid = 2, name = "priority".
+set priority to 6
+main: fork ok,now need to wait pids.
+set priority to 5
+set priority to 4
+set priority to 3
+set priority to 2
+set priority to 1
+child pid 7, acc 1480000, time 2010
+child pid 6, acc 1220000, time 2010
+child pid 5, acc 976000, time 2010
+child pid 4, acc 724000, time 2010
+child pid 3, acc 492000, time 2010
+main: pid 3, acc 492000, time 2010
+main: pid 4, acc 724000, time 2010
+main: pid 5, acc 976000, time 2010
+main: pid 6, acc 1220000, time 2010
+main: pid 7, acc 1480000, time 2010
+main: wait pids over
+sched result: 1 1 2 2 3
+all user-mode processes have quit.
+init check memory pass.
+```
+
+**Challenge 1：`schedbench` 在 FIFO / RR / Stride 下的 QEMU 对比输出（2410550-杨博）：**
+
+- **FIFO (`make clean && make "DEFS=-DSCHED_FIFO -DTEST=schedbench -DTESTSTART=_binary_obj___user_schedbench_out_start -DTESTSIZE=_binary_obj___user_schedbench_out_size"`)**：
+
+```text
+sched class: FIFO_scheduler
+++ setup timer interrupts
+kernel_execve: pid = 2, name = "schedbench".
+set priority to 10
+schedbench: start t0=0
+set priority to 1
+child 0 (pid 3, work 2400000, prio 1): first=10, finish=990, resp=10, turn=990
+set priority to 5
+child 1 (pid 4, work 400000, prio 5): first=990, finish=1150, resp=990, turn=1150
+set priority to 2
+child 2 (pid 5, work 1200000, prio 2): first=1150, finish=1640, resp=1150, turn=1640
+set priority to 4
+child 3 (pid 6, work 400000, prio 4): first=1640, finish=1800, resp=1640, turn=1800
+set priority to 3
+child 4 (pid 7, work 800000, prio 3): first=1800, finish=2130, resp=1800, turn=2130
+schedbench summary: makespan=2130 ms, avg_resp=1118 ms, avg_turn=1542 ms
+all user-mode processes have quit.
+init check memory pass.
+```
+
+- **RR (`make clean && make "DEFS=-DSCHED_RR -DTEST=schedbench -DTESTSTART=_binary_obj___user_schedbench_out_start -DTESTSIZE=_binary_obj___user_schedbench_out_size"`)**：
+
+```text
+sched class: RR_scheduler
+++ setup timer interrupts
+kernel_execve: pid = 2, name = "schedbench".
+set priority to 10
+schedbench: start t0=0
+set priority to 1
+set priority to 5
+set priority to 2
+set priority to 4
+set priority to 3
+child 1 (pid 4, work 400000, prio 5): first=50, finish=810, resp=50, turn=810
+child 3 (pid 6, work 400000, prio 4): first=150, finish=860, resp=150, turn=860
+child 4 (pid 7, work 800000, prio 3): first=200, finish=1340, resp=200, turn=1340
+child 2 (pid 5, work 1200000, prio 2): first=100, finish=1620, resp=100, turn=1620
+child 0 (pid 3, work 2400000, prio 1): first=0, finish=2120, resp=0, turn=2120
+schedbench summary: makespan=2120 ms, avg_resp=100 ms, avg_turn=1350 ms
+all user-mode processes have quit.
+init check memory pass.
+```
+
+- **Stride (`make clean && make build-schedbench`)**：
+
+```text
+sched class: stride_scheduler
+++ setup timer interrupts
+kernel_execve: pid = 2, name = "schedbench".
+set priority to 10
+schedbench: start t0=0
+set priority to 3
+set priority to 4
+set priority to 2
+set priority to 5
+set priority to 1
+child 1 (pid 4, work 400000, prio 5): first=150, finish=660, resp=150, turn=660
+child 3 (pid 6, work 400000, prio 4): first=50, finish=680, resp=50, turn=680
+child 4 (pid 7, work 800000, prio 3): first=0, finish=1070, resp=0, turn=1070
+child 2 (pid 5, work 1200000, prio 2): first=100, finish=1410, resp=100, turn=1410
+child 0 (pid 3, work 2400000, prio 1): first=200, finish=2160, resp=200, turn=2160
+schedbench summary: makespan=2160 ms, avg_resp=100 ms, avg_turn=1196 ms
+all user-mode processes have quit.
+init check memory pass.
+```
 
 ---
 

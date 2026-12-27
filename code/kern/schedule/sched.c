@@ -55,7 +55,14 @@ void sched_init(void)
 {
     list_init(&timer_list);
 
+//lab6 function3 & challenge1 2410550
+#if defined(SCHED_RR)
     sched_class = &default_sched_class;
+#elif defined(SCHED_FIFO)
+    sched_class = &fifo_sched_class;
+#else
+    sched_class = &stride_sched_class;
+#endif
     if (sched_class == NULL)
     {
         cprintf("sched class: Lab4 process list (module 1)\n");

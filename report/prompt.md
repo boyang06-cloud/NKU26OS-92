@@ -279,3 +279,290 @@ struct sched_class default_sched_class;
 
 **Requirements**：队列修改过程中 run_link、proc->rq、proc_num 必须保持一致；不得在 tick 中直接调用 schedule()。
 ````
+
+
+# 模块三：Stride Scheduling 调度算法
+
+````markdown
+[PROMPT]
+
+**任务**：
+1. 修改 `kern/schedule/default_sched_stride.c` 中标有 `//lab6 function3 YOUR CODE` 的位置（保留标记并将 `YOUR CODE` 替换为 `2410550`），实现完整的 Stride Scheduling 调度算法，并定义 `stride_sched_class`。
+2. 修改 `kern/schedule/sched.c` 的 `sched_init()`，将系统默认调度类切换为 `&stride_sched_class`。
+
+**操作要求**：
+1. 必须直接修改项目中的实际文件，而不是仅展示代码。
+2. 保留 `//lab6 function3` 注释并将 `YOUR CODE` 替换为学号 `2410550`。
+3. 保留 `kern/schedule/sched.c` 中唯一的 `#include <default_sched.h>` 锚点与 `sched_init()` 函数边界结构，不修改 `Makefile` 和测试注入脚本。
+4. 不修改通用调度框架 `schedule()`、`wakeup_proc()` 的核心流程，不改动前序模块已完成的 `alloc_proc()`、`interrupt_handler()` 与 RR 调度器。
+5. 除 `stride_sched_class` 外，所有内部函数均设为 `static`。
+
+**输出要求**：
+直接进行文件操作，严格依据下面 `[RELY]`、`[GUARANTEE]` 和 `[SPECIFICATION]` 中给出的真实接口与数据结构完成修改，并确保通过 `make grade` 全部测试以及 `priority` 用户程序验证。
+
+[RELY]
+
+// 宏定义（kern/schedule/sched.h）
+#define MAX_TIME_SLICE 5
+
+// 调度类接口（kern/schedule/sched.h）
+struct sched_class
+{
+    const char *name;
+    void (*init)(struct run_queue *rq);
+    void (*enqueue)(struct run_queue *rq, struct proc_struct *proc);
+    void (*dequeue)(struct run_queue *rq, struct proc_struct *proc);
+    struct proc_struct *(*pick_next)(struct run_queue *rq);
+    void (*proc_tick)(struct run_queue *rq, struct proc_struct *proc);
+};
+
+// 运行队列（kern/schedule/sched.h）
+struct run_queue
+{
+    list_entry_t run_list;
+    unsigned int proc_num;
+    int max_time_slice;
+    skew_heap_entry_t *lab6_run_pool;
+};
+
+// 外部调度类声明（kern/schedule/default_sched.h）
+extern struct sched_class default_sched_class;
+extern struct sched_class stride_sched_class;
+
+// 进程控制块相关字段（kern/process/proc.h）
+struct proc_struct {
+    volatile bool need_resched;
+    struct run_queue *rq;
+    list_entry_t run_link;
+    int time_slice;
+    skew_heap_entry_t lab6_run_pool;
+    uint32_t lab6_stride;
+    uint32_t lab6_priority;
+};
+
+// 斜堆接口（libs/skew_heap.h）
+// 注意：skew_heap_merge 内部严格判断 comp(a, b) == -1（而非 < 0）
+static inline void skew_heap_init(skew_heap_entry_t *a);
+static inline skew_heap_entry_t *skew_heap_insert(
+    skew_heap_entry_t *a, skew_heap_entry_t *b, compare_f comp);
+static inline skew_heap_entry_t *skew_heap_remove(
+    skew_heap_entry_t *a, skew_heap_entry_t *b, compare_f comp);
+
+// 其他可用宏/函数
+#define le2proc(le, member) to_struct((le), struct proc_struct, member)
+list_init(), list_add_before(), list_del_init(), list_next(), list_empty(), assert()
+
+// 注入测试约束（tools/test_lab6.c）
+// 1. 要求 stride_sched_class.name 精确为 "stride_scheduler"
+// 2. 测试前会对 struct run_queue 执行 memset 清零，再调用 stride_init(&test_rq)
+
+[GUARANTEE]
+
+必须实现或修改的接口：
+
+```c
+// kern/schedule/default_sched_stride.c
+static int proc_stride_comp_f(void *a, void *b);
+static void stride_init(struct run_queue *rq);
+static void stride_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void stride_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *stride_pick_next(struct run_queue *rq);
+static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class stride_sched_class;
+
+// kern/schedule/sched.c
+void sched_init(void); // 默认绑定 stride_sched_class
+```
+
+你可以根据需要添加：
+- 内部宏定义：`USE_SKEW_HEAP`（设为 `1`）、`BIG_STRIDE`（设为 `0x7FFFFFFF`）
+- `USE_SKEW_HEAP == 0` 时的链表退化分支实现
+
+[SPECIFICATION]
+
+## proc_stride_comp_f
+
+**Pre-Condition**:
+- `a`、`b` 分别指向两个有效的 `struct proc_struct` 的 `lab6_run_pool` 成员。
+- 任意两个可运行进程的 `lab6_stride` 无符号差值不超过 `BIG_STRIDE`（`0x7FFFFFFF`）。
+
+**Post-Condition**:
+- 按 32 位有符号差值 `(int32_t)(p->lab6_stride - q->lab6_stride)` 比较两者先后顺序，正确处理无符号 32 位整数回绕溢出。
+
+  **Case 1（`p` 的 stride 大于 `q`）**:
+  - 有符号差值大于 `0` 时返回精确值 `1`。
+
+  **Case 2（两者 stride 相等）**:
+  - 有符号差值等于 `0` 时返回精确值 `0`。
+
+  **Case 3（`p` 的 stride 小于 `q`）**:
+  - 有符号差值小于 `0` 时返回精确值 `-1`。
+
+**Requirements**:
+- 必须严格返回 `1`、`0`、`-1`，不能直接返回差值 `c`，以适配 `skew_heap_merge` 对 `comp(a, b) == -1` 的判断。
+
+## stride_init
+
+**Pre-Condition**:
+- `rq` 指向待初始化的 `struct run_queue`（可能此前被清零）。
+
+**Post-Condition**:
+- `rq->run_list` 初始化为空双向循环链表。
+- `rq->lab6_run_pool` 置为 `NULL`。
+- `rq->proc_num` 置为 `0`。
+- `rq->max_time_slice` 显式设为 `MAX_TIME_SLICE`。
+
+## stride_enqueue
+
+**Pre-Condition**:
+- `proc` 处于可运行状态且当前不属于任何运行队列（`proc->rq == NULL`）。
+
+**Post-Condition**:
+- `proc` 被插入运行队列（斜堆模式下插入 `rq->lab6_run_pool`；链表模式下追加到 `rq->run_list` 队尾）。
+- 若 `proc->time_slice <= 0 || proc->time_slice > rq->max_time_slice`，将 `proc->time_slice` 重置为 `rq->max_time_slice`。
+- `proc->rq` 设为 `rq`，`rq->proc_num` 加 `1`。
+
+## stride_dequeue
+
+**Pre-Condition**:
+- `proc` 当前在 `rq` 中（`proc->rq == rq && rq->proc_num > 0`）。
+
+**Post-Condition**:
+- `proc` 从运行队列中移除（斜堆模式下从 `rq->lab6_run_pool` 删除并重新执行 `skew_heap_init(&(proc->lab6_run_pool))`；链表模式下调用 `list_del_init`）。
+- `proc->rq` 置为 `NULL`（满足 `schedule()` 中的 `next->rq == NULL` 断言），`rq->proc_num` 减 `1`。
+
+## stride_pick_next
+
+**Pre-Condition**:
+- `rq` 指向已初始化的运行队列。
+
+**Post-Condition**:
+- 队列为空时返回 `NULL`，不修改队列状态。
+- 队列非空时返回当前 `lab6_stride` 最小的可运行进程，并按优先级更新其 `lab6_stride`；不直接从队列中删除该进程（由框架层随后调用 `dequeue`）。
+
+  **Case 1（队列为空）**:
+  - `rq->lab6_run_pool == NULL`（或链表为空）时返回 `NULL`。
+
+  **Case 2（队列非空且 `p->lab6_priority == 0`）**:
+  - 为避免除零，步长取 `BIG_STRIDE`，执行 `p->lab6_stride += BIG_STRIDE`，返回 `p`。
+
+  **Case 3（队列非空且 `p->lab6_priority > 0`）**:
+  - 步长取 `BIG_STRIDE / p->lab6_priority`；若整数除法结果为 `0`（优先级大于 `BIG_STRIDE`），兜底为 `1`，再执行 `p->lab6_stride += step`，返回 `p`。
+
+## stride_proc_tick
+
+**Pre-Condition**:
+- 时钟中断到来，`proc` 为当前正在运行的非空闲进程。
+
+**Post-Condition**:
+- 若 `proc->time_slice > 0`，将其减 `1`。
+- 递减后若 `proc->time_slice <= 0`，将 `proc->need_resched` 置为 `1`。
+
+**Requirements**:
+- 不得在 `stride_proc_tick` 中直接调用 `schedule()`。
+- `stride_sched_class.name` 必须为 `"stride_scheduler"`。
+- `sched_init()` 默认绑定 `&stride_sched_class`。
+````
+
+# Challenge 1：FIFO 调度算法与多调度器定量对比基准
+
+````markdown
+[PROMPT]
+
+**任务**：完成 Lab 6 Challenge 1，在现有调度器框架下新增非抢占式 FIFO（FCFS）调度算法，提供编译期调度算法切换开关，并编写用户态基准程序定量对比 FIFO、RR、Stride 三种调度算法：
+1. 修改 `kern/schedule/default_sched.h`，导出 `fifo_sched_class` 声明。
+2. 新建 `kern/schedule/default_sched_fifo.c`，实现非抢占式 FIFO 调度器并定义 `fifo_sched_class`。
+3. 修改 `kern/schedule/sched.c` 的 `sched_init()`，支持通过编译宏 `SCHED_RR`、`SCHED_FIFO` 切换调度算法，未指定时默认使用 `stride_sched_class`。
+4. 新建 `user/schedbench.c`，设计混合长短任务与多优先级工作负载，统计并输出各子进程及全局的响应时间、周转时间与总完成时间（makespan）。
+
+**操作要求**：
+1. 必须直接修改或创建项目中的实际文件。
+2. 在新建文件与改动处标注 `//lab6 challenge1 2410550`。
+3. 不修改 `Makefile`（利用其自动扫描 `kern/schedule/*.c` 与 `user/*.c` 的机制），不破坏 `tools/inject.py` 注入规则，确保默认配置下 `make grade` 仍为 60/60。
+4. 保留 `default_sched.c` 和 `default_sched_stride.c` 的原有行为。
+
+**输出要求**：
+直接进行文件操作，按 `[RELY]`、`[GUARANTEE]`、`[SPECIFICATION]` 完成实现，并说明如何通过编译宏分别运行 FIFO、RR、Stride 进行定量对比。
+
+[RELY]
+
+// 调度框架定义（kern/schedule/sched.h）
+#define MAX_TIME_SLICE 5
+struct sched_class { name, init, enqueue, dequeue, pick_next, proc_tick };
+struct run_queue { run_list, proc_num, max_time_slice, lab6_run_pool };
+
+// 外部调度类声明（kern/schedule/default_sched.h）
+extern struct sched_class default_sched_class;
+extern struct sched_class stride_sched_class;
+
+// 进程控制块与链表接口
+struct proc_struct 中的 rq、run_link、time_slice；
+list_init(), list_add_before(), list_del_init(), list_next(), le2proc(), assert();
+
+// 用户态接口（user/libs/ulib.h, user/libs/stdio.h）
+int fork(void);
+int waitpid(int pid, int *store);
+void exit(int error_code);
+int getpid(void);
+unsigned int gettime_msec(void);
+void lab6_setpriority(uint32_t priority);
+int kill(int pid);
+int cprintf(const char *fmt, ...);
+
+[GUARANTEE]
+
+必须实现或修改的接口：
+
+```c
+// kern/schedule/default_sched.h
+extern struct sched_class fifo_sched_class;
+
+// kern/schedule/default_sched_fifo.c
+static void FIFO_init(struct run_queue *rq);
+static void FIFO_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void FIFO_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *FIFO_pick_next(struct run_queue *rq);
+static void FIFO_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class fifo_sched_class;
+
+// kern/schedule/sched.c
+void sched_init(void); // 支持 SCHED_RR / SCHED_FIFO，默认 Stride
+
+// user/schedbench.c
+int main(void);
+```
+
+[SPECIFICATION]
+
+## FIFO_init / FIFO_enqueue / FIFO_dequeue / FIFO_pick_next / FIFO_proc_tick
+
+**Pre-Condition**:
+- 运行队列与进程控制块遵循 `sched.h` 和 `proc.h` 的定义。
+
+**Post-Condition**:
+- `FIFO_init`：初始化 `run_list`、`proc_num = 0`、`max_time_slice = MAX_TIME_SLICE`、`lab6_run_pool = NULL`。
+- `FIFO_enqueue`：断言 `list_empty(&(proc->run_link)) && proc->rq == NULL`，用 `list_add_before` 插入 `run_list` 队尾，重置 `time_slice = rq->max_time_slice`，设置 `proc->rq = rq` 并将 `proc_num` 加 `1`。
+- `FIFO_dequeue`：断言 `!list_empty(&(proc->run_link)) && proc->rq == rq && rq->proc_num > 0`，调用 `list_del_init` 摘链，清零 `proc->rq = NULL` 并将 `proc_num` 减 `1`。
+- `FIFO_pick_next`：队列非空时返回队首进程，为空时返回 `NULL`，不修改队列。
+- `FIFO_proc_tick`：保持为空操作，不递减时间片、不置位 `need_resched`，实现非抢占式 FCFS（运行进程独占 CPU 直至退出、阻塞或主动 `yield()`）。
+- `fifo_sched_class.name` 设为 `"FIFO_scheduler"`。
+
+## sched_init 调度算法切换
+
+**Post-Condition**:
+- 定义 `SCHED_RR` 时绑定 `&default_sched_class`。
+- 定义 `SCHED_FIFO` 时绑定 `&fifo_sched_class`。
+- 未定义上述宏时默认绑定 `&stride_sched_class`。
+
+## user/schedbench.c 基准程序
+
+**Pre-Condition**:
+- 系统支持 `fork`、`waitpid`、`gettime_msec` 和 `lab6_setpriority`。
+
+**Post-Condition**:
+- 父进程设置高优先级（`10`）记录起始时间 `t0`，按顺序 `fork` 5 个子进程。
+- 子进程工作量设为长任务最先到达、短任务紧随其后（以暴露 FIFO 的护航效应），同时分配不同优先级（`{1, 5, 2, 4, 3}`）以体现 Stride 的按权调度效果。
+- 工作量规模应使总 makespan 处于 1.5~3 秒范围（远大于 10ms 时钟粒度），以便稳定区分不同策略的响应时间与周转时间差异。
+- 每个子进程记录首次执行时间 `first_run` 与完成时间 `finish`，打印 `resp = first_run - t0`、`turn = finish - t0`，并将两者编码为 `(int)((resp << 16) | (turn & 0xFFFF))` 通过 `exit()` 返回父进程。
+- 父进程回收全部子进程后输出汇总指标：`makespan`、`avg_resp`、`avg_turn`。
+````
