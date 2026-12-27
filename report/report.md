@@ -54,18 +54,14 @@
 
 ### 2.1 本章节的逻辑主线
 
-[请用自己的话描述本章实验的核心主线，例如：
-- 本章围绕哪个核心主题展开？（例如：用户进程管理、虚拟内存、文件系统等）
-- 整个实验解决什么问题？（例如：如何让用户程序运行在操作系统之上）]
+本章围绕“进程调度”展开：把 lab5 中直接遍历 `proc_list` 的简化调度，升级为“调度器框架 + 调度类”的结构，并实现 Round Robin（时间片轮转）和 Stride（按优先级比例分配）两种算法。核心问题是让通用调度流程（入队、选下一个、出队、时钟节拍、切换）与具体调度策略分离，使内核既能公平轮转所有进程，又能按优先级分配 CPU 时间，并且方便扩展新算法。
 
 ### 2.2 功能的逐步实现
 
-[说明本章实验是按照什么顺序逐步实现各个功能的，以及为什么要按这个顺序，例如：
-
-1. 首先实现**功能A** → 为什么首先实现这个？（例如：建立系统调用接口是后续所有用户态功能的基础）
-2. 接着再完善**功能B** → 为什么接着实现这个？（例如：有了系统调用后，需要能够加载和启动第一个用户进程）
-3. 然后完成**功能C** → 为什么然后实现这个？（例如：有了第一个进程后，需要实现进程复制功能）
-4. 最后补充了**功能D** → 为什么最后实现这个？（例如：最后完善进程退出和清理机制，形成完整闭环）]
+1. 首先实现**功能模块一（调度器框架准备与更新）** → 在 PCB 中初始化调度字段、把时钟中断交给 `sched_class_proc_tick`，让 `sched.c` 的通用调度框架有可用的进程状态和时间片输入，这是后续所有调度算法的基础。
+2. 接着实现**功能模块二（Round Robin 调度算法）** → 在统一框架下实现最简单的 `default_sched_class`，通过链表维护运行队列、用时间片驱动轮转，验证 `enqueue/pick_next/dequeue/proc_tick` 这套接口能正常工作。
+3. 然后实现**功能模块三（Stride Scheduling 调度算法）** → 引入优先级和 stride，用斜堆维护最小 stride 进程，实现按优先级比例分配 CPU，并在 `sched_init` 中切换调度类，最后用 `priority` 程序验证比例关系。
+4. 最后完成**Challenge 1（FIFO 调度与定量对比）** → 增加 FIFO 调度类和 `schedbench` 基准程序，在相同负载下比较 FIFO、RR、Stride 的响应时间、周转时间与公平性，形成对调度算法的定量认识。
 
 ---
 
@@ -1041,7 +1037,7 @@ struct sched_class default_sched_class;
 
 **3. make grade 与 QEMU 现象**
 
-注入测试中 `[Test RR Scheduler] PASS`；QEMU 中 `sched class: RR_scheduler` 打印后，`priority` 程序创建多个不同优先级的子进程，RR 不做优先级区分，子进程按时间片轮流执行并依次退出，最终输出 `all user-mode processes have quit.`、`init check memory pass.`。由于 Stride 模块（模块三）尚未合并，完整 `make grade` 的 Stride 项暂时无法通过。
+注入测试中 `[Test RR Scheduler] PASS`；QEMU 中 `sched class: RR_scheduler` 打印后，`priority` 程序创建多个不同优先级的子进程，RR 不做优先级区分，子进程按时间片轮流执行并依次退出，最终输出 `all user-mode processes have quit.`、`init check memory pass.`。模块三（Stride）合并后，完整 `make grade` 的 RR、Stride 和 check output 三项全部通过（`Total Score: 60/60`）。
 
 **4. RR 的优缺点与时间片大小**
 
@@ -1515,7 +1511,7 @@ int main(void);
 
 ![RR priority 运行](./images/lab6_rr_test.png)
 
-说明：模块二只实现 RR，注入脚本会同时调用 Stride 调度器测试；本地验证时在临时副本中为空缺的 Stride 模块提供了占位符号并跳过 Stride 断言，确认 RR 的初始化、入队、选取、时钟节拍和出队全部通过。完整 `make grade` 需等模块三（Stride）合并后运行。
+说明：模块二只实现 RR 时，注入脚本会同时调用 Stride 调度器测试，因此本地验证 RR 时在临时副本中为空缺的 Stride 模块提供了占位符号并跳过 Stride 断言，确认 RR 的初始化、入队、选取、时钟节拍和出队全部通过。模块三（Stride）合并后，注入测试与完整 `make grade` 全部通过（`Total Score: 60/60`）；下图为 Stride 调度下 `priority` 程序的运行输出。
 
 **模块三（Stride Scheduling）与完整 `make grade` 验证输出（2410550-杨博）：**
 
@@ -1557,6 +1553,8 @@ sched result: 1 1 2 2 3
 all user-mode processes have quit.
 init check memory pass.
 ```
+
+![Stride priority 运行](./images/lab6_stride_test.png)
 
 **Challenge 1：`schedbench` 在 FIFO / RR / Stride 下的 QEMU 对比输出（2410550-杨博）：**
 
@@ -1635,11 +1633,28 @@ init check memory pass.
 
 ### 对操作系统的理解
 
-1. 列出你们认为本实验中重要的知识点，以及与对应的 OS 原理中的知识点，并简要说明二者的含义、关系和差异
-2. 列出你们认为 OS 原理中很重要、但在本实验中没有对应上的知识点
+**1. 本实验的重要知识点及与 OS 原理的对应关系**
+
+- **调度器框架与策略分离**：本实验用 `struct sched_class` 的五个函数指针（`init/enqueue/dequeue/pick_next/proc_tick`）把通用调度流程与具体算法解耦，`sched.c` 只依赖统一接口。OS 原理中的“调度器/调度策略”模块化思想与此一致；差异在于本实验只有一个全局 `__rq`、单核，OS 原理中通常每个 CPU 有独立运行队列，并需要负载均衡与核间同步。
+- **时间片轮转（RR）**：本实验每个进程 `time_slice = MAX_TIME_SLICE`（5 个 tick），时钟中断调用 `sched_class_proc_tick` 递减时间片，耗尽置 `need_resched`，在 trap 返回用户态前触发 `schedule()`，进程重新入队尾。对应 OS 原理的时间片轮转调度；OS 原理中时间片大小会动态调整，并有优先级/多级反馈队列。
+- **Stride 比例调度**：每个进程按 `pass = BIG_STRIDE / priority` 增长 stride，每次选 stride 最小的进程运行，长期 CPU 时间与优先级成正比。对应 OS 原理中的加权公平调度（如 CFS 用 `vruntime` 加红黑树）；本实验用 32 位整数和斜堆实现，是简化的确定性方案。
+- **进程状态与调度衔接**：`PROC_RUNNABLE/SLEEPING/ZOMBIE`、`wakeup_proc` 入队、`schedule` 中切换 `current`/页表/`switch_to`，以及时钟中断触发抢占，对应 OS 原理中的就绪/阻塞/运行状态转换与抢占式调度。OS 原理中还有等待队列、优先级继承、实时调度等更复杂机制。
+- **系统调用与特权级（前序实验）**：用户程序通过 `ecall` 从 U 态进入 S 态，`__alltraps` 保存 trapframe，`syscall` 按调用号分发，`sret` 返回用户态；这与 OS 原理中“用户态/内核态隔离 + 系统调用接口”相对应，但本实验没有完整的权限检查与用户指针验证（仅部分 `user_mem_check`）。
+
+**2. OS 原理中重要但本实验未覆盖的知识点**
+
+- 多处理器调度（SMP）：每核独立运行队列、负载均衡、CPU 亲和性、IPI 核间唤醒。
+- 优先级反转与优先级继承、实时调度（EDF/RM）。
+- 多级反馈队列、CFS 的 vruntime 红黑树实现（Challenge 2 仅为可选）。
+- 完整的按需分页与页面置换（swap）；本实验缺页处理与 COW 只在 Challenge 中部分实现。
+- 文件系统与 I/O 调度、信号与进程间通信、完整的同步原语（信号量、管程）和死锁处理。
+- 用户态线程、内核线程与用户进程的完整模型差异，以及进程创建后的资源限制（cgroup 等）。
 
 ### AI 协作开发的经验
 
-[写出你们在与 AI 协作过程中实际收获的经验或者感悟]
+- 四段式提示词（PROMPT/RELY/GUARANTEE/SPECIFICATION）能显著减少 AI 猜错接口和文件位置；把真实的 `struct sched_class`、`run_queue`、`proc_struct` 字段和函数签名放进 `[RELY]`，把每个函数的 Pre/Post-Condition 和边界情况写进 `[SPECIFICATION]`，生成代码更贴近工程。
+- 必须用测试结果反推问题：RR 的 `max_time_slice` 初始化和 `dequeue` 清 `rq`、Stride 的 `skew_heap` 比较函数返回 `-1/0/1` 约定、`BIG_STRIDE` 溢出比较、`priority` 运行结果，都是通过注入测试与 QEMU 实际运行发现并修正的。
+- 分模块迭代比一次性让 AI 写全部代码更可靠；每次只改标记处并保留已有模块，出错时先看断言/输出和代码行号，再修改提示词，而不是盲目重写。
+- 还要注意环境适配问题（GCC 15 的 `-Wint-conversion`、`entry.S` 恒等映射、ld 参数），这些不是算法本身的问题，但会阻断测试，需要单独排查并在报告中说明。
 
 ---
