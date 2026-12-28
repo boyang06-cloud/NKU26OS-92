@@ -1041,7 +1041,7 @@ struct sched_class default_sched_class;
 
 **3. make grade 与 QEMU 现象**
 
-注入测试中 `[Test RR Scheduler] PASS`；QEMU 中 `sched class: RR_scheduler` 打印后，`priority` 程序创建多个不同优先级的子进程，RR 不做优先级区分，子进程按时间片轮流执行并依次退出，最终输出 `all user-mode processes have quit.`、`init check memory pass.`。由于 Stride 模块（模块三）尚未合并，完整 `make grade` 的 Stride 项暂时无法通过。
+注入测试中 `[Test RR Scheduler] PASS`；QEMU 中 `sched class: RR_scheduler` 打印后，`priority` 程序创建多个不同优先级的子进程，RR 不做优先级区分，子进程按时间片轮流执行并依次退出，最终输出 `all user-mode processes have quit.`、`init check memory pass.`。
 
 **4. RR 的优缺点与时间片大小**
 
@@ -1309,23 +1309,40 @@ void sched_init(void); // 默认绑定 stride_sched_class
 | **stride 溢出处理** | 在 `proc_stride_comp_f` 规格中定义 `BIG_STRIDE = 0x7FFFFFFF` 并要求按 `(int32_t)(p->lab6_stride - q->lab6_stride)` 比较，严格返回 `1`/`0`/`-1`。 | 已满足：在任意两进程 stride 差值不超过 `BIG_STRIDE`（即 $2^{31}-1$）时，32 位无符号减法后强转为 `int32_t` 的符号仍准确反映大小关系，完美消除无符号回绕。 |
 | **调度框架接口** | 在 `[GUARANTEE]` 中列出 6 个 `static` 函数、`stride_sched_class`（名称 `"stride_scheduler"`）以及 `sched_init()` 绑定，且禁止破坏 `default_sched.h` 锚点与 `Makefile`。 | 已满足：`make grade` 注入测试 `[Test RR Scheduler] PASS` 与 `[Test Stride Scheduler] PASS` 均通过，总分 `60/60`。 |
 
-**2. 简要证明：经过足够多时间片后，每个进程分配到的时间片数目与优先级成正比**
+**2. 回答：简要说明：经过足够多时间片后，每个进程分配到的时间片数目与优先级成正比**
 
-设系统中共有 $m$ 个持续可运行的进程，优先级分别为 $p_1, p_2, \dots, p_m > 0$，对应的步长为 $s_i = \frac{B}{p_i}$（其中 $B = \text{BIG\_STRIDE}$），忽略整数截断误差。
+可以把它类比成“**走同样多的总路程，步子越小的人走的步数越多**”：
 
-1. **Stride 差值有界性**：每次调度总是选择当前 stride 最小的进程 $k$ 执行一个时间片，并将其 stride 增加 $s_k \le B$。因此在任意时刻，任意两个进程 $i, j$ 的 stride 差值满足（否则在 $i$ 超过 $j$ 超过 $B$ 之前，较小的 $j$ 必然会被优先选中）：
-   $$|S_i - S_j| \le \max_{k} s_k \le B$$
-2. **与运行次数的关系**：设经过总计 $T$ 个时间片后，进程 $i$ 被调度了 $n_i$ 次，忽略初始偏置，有 $S_i = n_i s_i = n_i \cdot \frac{B}{p_i}$。代入有界不等式得：
-   $$\left|\frac{n_i B}{p_i} - \frac{n_j B}{p_j}\right| \le B \implies \left|\frac{n_i}{p_i} - \frac{n_j}{p_j}\right| \le 1$$
-3. **渐近比例关系**：由此可知任意两进程获得的时间片数与优先级之比仅相差不超过 1 个归一化单位：
-   $$\left|\frac{n_i}{n_j} - \frac{p_i}{p_j}\right| \le \frac{p_i}{n_j}$$
-   当总时间片数 $T \to \infty$（各进程 $n_j \to \infty$）时，误差项 $\frac{p_i}{n_j} \to 0$，即：
-   $$\lim_{T \to \infty} \frac{n_i}{n_j} = \frac{p_i}{p_j}$$
+- 每个进程每运行一个时间片，它的 `stride` 就前进一小步，步长为 `pass = BIG_STRIDE / priority`。优先级越高，每一步越小。
+- 调度器每次都挑当前 `stride` 最小的（走得最靠后的）进程来运行，所以所有可运行进程总是齐头并进，彼此差距最多不超过最大步长 `BIG_STRIDE`。
+- 经过足够多的时间片后，大家累计走过的总 `stride`（记为 $S$）几乎相等，因此优先级为 $p_i$ 的进程运行的时间片数约为：
+  $$n_i \approx \frac{S}{\text{pass}_i} = \frac{S}{\text{BIG\_STRIDE}} \cdot p_i \propto p_i$$
+  也就是说，时间片数近似与优先级成正比，且运行时间越长，前后差距（至多差一个步长）占总数的比例越小，就越接近精确比例。
 
-**结合本次 `priority` 实测数据的直观印证**：`user/priority.c` 在 `MAX_TIME = 2000ms`（约 40 个 50ms 时间片）下实测 5 个子进程（优先级 1~5）的 `acc` 为 `492000 : 724000 : 976000 : 1220000 : 1480000`，正好对应 `4, 6, 8, 10, 12` 个时间片：
-- 因 `fork()` 后的子进程在首个时间片内才调用 `lab6_setpriority(i+1)`，首轮 5 个子进程均以 `alloc_proc()` 赋予的默认优先级 `1` 计步，各占 1 个初始时间片（`+1, +1, +1, +1, +1`）。
-- 随后 2 个完整周期共 30 个时间片严格按 `1:2:3:4:5` 分配（`+2, +4, +6, +8, +10`）。
-- 在 `2010ms` 截止时恰好位于第 3 周期开头（各运行 1 片，`+1, +1, +1, +1, +1`），因此最终总数为 `4:6:8:10:12`，原始比值取整输出 `sched result: 1 1 2 2 3`；但相邻优先级增量均稳定在约 `244,000`（恰好 2 个时间片），扣除首尾各 1 个均等片后为 `248000 : 480000 : 732000 : 976000 : 1236000` ≈ **`1.00 : 1.94 : 2.95 : 3.94 : 4.98`**，清晰验证了 Stride 的按比例分配特性。
+在本次 `priority` 实测（`2010ms`）中，优先级 1~5 的 `acc` 为 `492000 : 724000 : 976000 : 1220000 : 1480000`，相邻优先级增量稳定在约 `244,000`（约 2 个时间片），直观印证了这一规律。
+
+**3. 补充提问：Stride 溢出与 `BIG_STRIDE` 取值**
+
+**提问 1：如何证明在每次 Stride 调度步骤中均有 `STRIDE_MAX - STRIDE_MIN <= PASS_MAX`？**
+
+使用数学归纳法证明：
+
+1. **初始状态（基础情形）**：所有进程创建时 `lab6_stride` 均初始化为 `0`，因此 `STRIDE_MAX - STRIDE_MIN = 0 - 0 = 0 <= PASS_MAX`，结论成立。
+2. **归纳假设**：假设某次调度前，队列中任意进程的 `stride` 均满足 `STRIDE_MAX - STRIDE_MIN <= PASS_MAX`。
+3. **归纳步骤**：本次调度选出当前 `stride` 最小的进程 `p`（其值为 `STRIDE_MIN`），运行后将其更新为 `STRIDE_NEW = STRIDE_MIN + p.pass`（其中 `p.pass <= PASS_MAX`）；其余进程 `stride` 不变且均 `>= STRIDE_MIN`。因此更新后的最小值满足 `STRIDE_MIN' >= STRIDE_MIN`。对更新后的最大值 `STRIDE_MAX'` 分两种情况讨论：
+   - **情况 A（`STRIDE_NEW <= STRIDE_MAX`）**：最大值仍为 `STRIDE_MAX' = STRIDE_MAX`，于是
+     $$\text{STRIDE\_MAX}' - \text{STRIDE\_MIN}' \le \text{STRIDE\_MAX} - \text{STRIDE\_MIN} \le \text{PASS\_MAX}$$
+   - **情况 B（`STRIDE_NEW > STRIDE_MAX`）**：新的最大值变为 `STRIDE_MAX' = STRIDE_MIN + p.pass`，于是
+     $$\text{STRIDE\_MAX}' - \text{STRIDE\_MIN}' \le (\text{STRIDE\_MIN} + p.\text{pass}) - \text{STRIDE\_MIN} = p.\text{pass} \le \text{PASS\_MAX}$$
+
+两种情况下不等式都保持成立。由数学归纳法可知，在每次 Stride 调度步骤中都有 `STRIDE_MAX - STRIDE_MIN <= PASS_MAX`。
+
+**提问 2：在 ucore 中 `stride` 采用无符号 32 位整数表示时，`BIG_STRIDE` 应该取多少才能保证比较正确？**
+
+- 用带符号 32 位整数 `(int32_t)(a - b)` 判断两个无符号 32 位 `stride` 的大小关系时，要使结果与理论差值符号一致，必须保证理论差值的绝对值落在 `[-0x7FFFFFFF, +0x7FFFFFFF]` 内（即严格小于 $2^{31}$）。若差值达到 $2^{31}$（`0x80000000`），则 `(int32_t)(a - b)` 和 `(int32_t)(b - a)` 会同时等于 `-2147483648 < 0`，造成比较矛盾。
+- 由提问 1 及优先级约束（`priority >= 1`）可得：
+  $$\text{STRIDE\_MAX} - \text{STRIDE\_MIN} \le \text{PASS\_MAX} \le \text{BIG\_STRIDE}$$
+- 因此只要满足 `BIG_STRIDE <= 2^31 - 1`（即 `0x7FFFFFFF`）即可保证比较结果在溢出回绕时依然正确。为了尽量减小整数除法 `BIG_STRIDE / priority` 的截断误差，ucore 中通常取其最大值 **`BIG_STRIDE = 0x7FFFFFFF`**（即 $2^{31} - 1 = 2147483647$）。
 
 ---
 
@@ -1474,7 +1491,7 @@ int main(void);
 - **第一次迭代**：`default_sched_fifo.c` 一次编译通过，但初版 `schedbench.c` 的工作量设为 `{60000, 10000, 30000, 10000, 20000}`，在 QEMU 中总耗时仅 `makespan = 70 ms`（仅 7 个 10ms 时钟滴答），接近时钟分辨率下限，难以充分反映时间片轮转与步长权重的长期差异。
 - **第二次迭代**：将 `workloads` 等比放大 40 倍至 `{2400000, 400000, 1200000, 400000, 800000}`，总耗时提升至约 `2.1s`（约 40 余个时间片），三类调度算法在响应时间与周转时间上的特征差异清晰显现。
 
-#### 定量对比分析与适用范围
+### 三种调度方法定量对比分析与适用范围
 
 在 QEMU 同一工作负载下（`child 0→4` 工作量 `{2400000, 400000, 1200000, 400000, 800000}`，优先级 `{1, 5, 2, 4, 3}`，切换前执行 `make clean`）测得如下数据：
 
@@ -1519,115 +1536,9 @@ int main(void);
 
 **模块三（Stride Scheduling）与完整 `make grade` 验证输出（2410550-杨博）：**
 
-```text
-lab6 injection complete
-priority:                (1.0s)
-  -check result:                               -RR Scheduler:                             OK
-  -Stride Scheduler:                         OK
-OK
-  -check output:                             OK
-Total Score: 60/60
-```
+![模块三运行截图](./images/image.png)
 
-**QEMU 运行 `priority`（默认 `stride_scheduler`）输出：**
 
-```text
-sched class: stride_scheduler
-++ setup timer interrupts
-kernel_execve: pid = 2, name = "priority".
-set priority to 6
-main: fork ok,now need to wait pids.
-set priority to 5
-set priority to 4
-set priority to 3
-set priority to 2
-set priority to 1
-child pid 7, acc 1480000, time 2010
-child pid 6, acc 1220000, time 2010
-child pid 5, acc 976000, time 2010
-child pid 4, acc 724000, time 2010
-child pid 3, acc 492000, time 2010
-main: pid 3, acc 492000, time 2010
-main: pid 4, acc 724000, time 2010
-main: pid 5, acc 976000, time 2010
-main: pid 6, acc 1220000, time 2010
-main: pid 7, acc 1480000, time 2010
-main: wait pids over
-sched result: 1 1 2 2 3
-all user-mode processes have quit.
-init check memory pass.
-```
-
-**Challenge 1：`schedbench` 在 FIFO / RR / Stride 下的 QEMU 对比输出（2410550-杨博）：**
-
-- **FIFO (`make clean && make "DEFS=-DSCHED_FIFO -DTEST=schedbench -DTESTSTART=_binary_obj___user_schedbench_out_start -DTESTSIZE=_binary_obj___user_schedbench_out_size"`)**：
-
-```text
-sched class: FIFO_scheduler
-++ setup timer interrupts
-kernel_execve: pid = 2, name = "schedbench".
-set priority to 10
-schedbench: start t0=0
-set priority to 1
-child 0 (pid 3, work 2400000, prio 1): first=10, finish=990, resp=10, turn=990
-set priority to 5
-child 1 (pid 4, work 400000, prio 5): first=990, finish=1150, resp=990, turn=1150
-set priority to 2
-child 2 (pid 5, work 1200000, prio 2): first=1150, finish=1640, resp=1150, turn=1640
-set priority to 4
-child 3 (pid 6, work 400000, prio 4): first=1640, finish=1800, resp=1640, turn=1800
-set priority to 3
-child 4 (pid 7, work 800000, prio 3): first=1800, finish=2130, resp=1800, turn=2130
-schedbench summary: makespan=2130 ms, avg_resp=1118 ms, avg_turn=1542 ms
-all user-mode processes have quit.
-init check memory pass.
-```
-
-- **RR (`make clean && make "DEFS=-DSCHED_RR -DTEST=schedbench -DTESTSTART=_binary_obj___user_schedbench_out_start -DTESTSIZE=_binary_obj___user_schedbench_out_size"`)**：
-
-```text
-sched class: RR_scheduler
-++ setup timer interrupts
-kernel_execve: pid = 2, name = "schedbench".
-set priority to 10
-schedbench: start t0=0
-set priority to 1
-set priority to 5
-set priority to 2
-set priority to 4
-set priority to 3
-child 1 (pid 4, work 400000, prio 5): first=50, finish=810, resp=50, turn=810
-child 3 (pid 6, work 400000, prio 4): first=150, finish=860, resp=150, turn=860
-child 4 (pid 7, work 800000, prio 3): first=200, finish=1340, resp=200, turn=1340
-child 2 (pid 5, work 1200000, prio 2): first=100, finish=1620, resp=100, turn=1620
-child 0 (pid 3, work 2400000, prio 1): first=0, finish=2120, resp=0, turn=2120
-schedbench summary: makespan=2120 ms, avg_resp=100 ms, avg_turn=1350 ms
-all user-mode processes have quit.
-init check memory pass.
-```
-
-- **Stride (`make clean && make build-schedbench`)**：
-
-```text
-sched class: stride_scheduler
-++ setup timer interrupts
-kernel_execve: pid = 2, name = "schedbench".
-set priority to 10
-schedbench: start t0=0
-set priority to 3
-set priority to 4
-set priority to 2
-set priority to 5
-set priority to 1
-child 1 (pid 4, work 400000, prio 5): first=150, finish=660, resp=150, turn=660
-child 3 (pid 6, work 400000, prio 4): first=50, finish=680, resp=50, turn=680
-child 4 (pid 7, work 800000, prio 3): first=0, finish=1070, resp=0, turn=1070
-child 2 (pid 5, work 1200000, prio 2): first=100, finish=1410, resp=100, turn=1410
-child 0 (pid 3, work 2400000, prio 1): first=200, finish=2160, resp=200, turn=2160
-schedbench summary: makespan=2160 ms, avg_resp=100 ms, avg_turn=1196 ms
-all user-mode processes have quit.
-init check memory pass.
-```
 
 ---
 
