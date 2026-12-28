@@ -6,6 +6,7 @@
 
 #define TOTAL 5
 
+// 固定工作量的忙等待循环，用于模拟 CPU 计算耗时
 static void
 spin_delay(void)
 {
@@ -17,6 +18,7 @@ spin_delay(void)
     }
 }
 
+// 调度器定量对比基准：创建 5 个不同工作量与优先级的子进程，统计并汇总响应时间、周转时间和 makespan
 int
 main(void)
 {

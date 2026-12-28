@@ -11,8 +11,8 @@
 #define USE_SKEW_HEAP 1
 #define BIG_STRIDE 0x7FFFFFFF
 
-/* The compare function for two skew_heap_node_t's and the
- * corresponding procs */
+// 比较两个斜堆节点对应进程的 stride，按 32 位有符号差值处理溢出
+// 严格返回 1 / 0 / -1，以匹配 skew_heap_merge 中 comp(a, b) == -1 的判断
 static int
 proc_stride_comp_f(void *a, void *b)
 {
@@ -27,6 +27,7 @@ proc_stride_comp_f(void *a, void *b)
         return -1;
 }
 
+// 初始化 Stride 运行队列（链表头、斜堆根、进程计数与最大时间片）
 static void
 stride_init(struct run_queue *rq)
 {
@@ -36,6 +37,7 @@ stride_init(struct run_queue *rq)
     rq->max_time_slice = MAX_TIME_SLICE;
 }
 
+// 将进程加入运行队列（默认插入斜堆），并在时间片无效时重置为最大值
 static void
 stride_enqueue(struct run_queue *rq, struct proc_struct *proc)
 {
@@ -54,6 +56,7 @@ stride_enqueue(struct run_queue *rq, struct proc_struct *proc)
     rq->proc_num++;
 }
 
+// 将进程从运行队列移除，重置斜堆节点并清空 proc->rq
 static void
 stride_dequeue(struct run_queue *rq, struct proc_struct *proc)
 {
@@ -69,6 +72,8 @@ stride_dequeue(struct run_queue *rq, struct proc_struct *proc)
     rq->proc_num--;
 }
 
+// 选出当前 stride 最小的进程，并按 BIG_STRIDE / priority 更新其 stride
+// 队列为空返回 NULL；对 priority == 0 与整数除法结果为 0 的情况做兜底
 static struct proc_struct *
 stride_pick_next(struct run_queue *rq)
 {
@@ -103,6 +108,7 @@ stride_pick_next(struct run_queue *rq)
     return p;
 }
 
+// 处理时钟节拍：递减当前进程剩余时间片，耗尽时置位 need_resched
 static void
 stride_proc_tick(struct run_queue *rq, struct proc_struct *proc)
 {

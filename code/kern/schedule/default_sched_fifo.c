@@ -8,6 +8,7 @@
 // Challenge 1: 非抢占式 FIFO (FCFS) 调度算法
 // 按入队先后顺序调度，运行中的进程不因时钟中断被抢占，直到退出、阻塞或主动 yield
 
+// 初始化 FIFO 运行队列
 static void
 FIFO_init(struct run_queue *rq)
 {
@@ -17,6 +18,7 @@ FIFO_init(struct run_queue *rq)
     rq->lab6_run_pool = NULL;
 }
 
+// 将进程插入运行队列尾部，并同步队列指针与进程计数
 static void
 FIFO_enqueue(struct run_queue *rq, struct proc_struct *proc)
 {
@@ -27,6 +29,7 @@ FIFO_enqueue(struct run_queue *rq, struct proc_struct *proc)
     rq->proc_num++;
 }
 
+// 将进程从运行队列摘下，清空 proc->rq 并减少进程计数
 static void
 FIFO_dequeue(struct run_queue *rq, struct proc_struct *proc)
 {
@@ -36,6 +39,7 @@ FIFO_dequeue(struct run_queue *rq, struct proc_struct *proc)
     rq->proc_num--;
 }
 
+// 选择队首进程运行，队列为空时返回 NULL
 static struct proc_struct *
 FIFO_pick_next(struct run_queue *rq)
 {
@@ -47,6 +51,7 @@ FIFO_pick_next(struct run_queue *rq)
     return NULL;
 }
 
+// 非抢占式 FIFO 不在时钟中断中触发抢占，保持为空操作
 static void
 FIFO_proc_tick(struct run_queue *rq, struct proc_struct *proc)
 {

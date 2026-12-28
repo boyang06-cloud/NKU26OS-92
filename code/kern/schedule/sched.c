@@ -56,6 +56,7 @@ void sched_init(void)
     list_init(&timer_list);
 
 //lab6 function3 & challenge1 2410550
+// 编译期选择调度算法：默认 Stride，可通过 -DSCHED_RR / -DSCHED_FIFO 切换
 #if defined(SCHED_RR)
     sched_class = &default_sched_class;
 #elif defined(SCHED_FIFO)
